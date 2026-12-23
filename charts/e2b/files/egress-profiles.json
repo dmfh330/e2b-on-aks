@@ -1,0 +1,86 @@
+{
+  "7f5d1205893611b0308889aabc5b2fd11aaaba07f58293a1619c129ad0a67191": {
+    "version": "v0.31.0",
+    "symbolPrefix": "github.com/e2b-dev/infra/packages/orchestrator/pkg/tcpfirewall.",
+    "sites": [
+      {
+        "function": "domainHandler",
+        "offset": 630,
+        "program": "domain_allow"
+      },
+      {
+        "function": "domainHandler",
+        "offset": 1298,
+        "program": "domain_block"
+      },
+      {
+        "function": "cidrOnlyHandler",
+        "offset": 557,
+        "program": "cidr_allow"
+      },
+      {
+        "function": "cidrOnlyHandler",
+        "offset": 814,
+        "program": "cidr_block"
+      }
+    ],
+    "defines": {
+      "HOST_PTR_OFF": -32,
+      "HOST_LEN_OFF": -184,
+      "CONN_FRAME_OFF": 16,
+      "CONN_SBX_OFF": 16,
+      "CONN_IP_OFF": 24,
+      "CONN_PORT_OFF": 48,
+      "CONN_PORT_SIZE": 8,
+      "SBX_METADATA_OFF": 8,
+      "METADATA_RUNTIME_OFF": 32,
+      "RT_TEMPLATE_OFF": 0,
+      "RT_SANDBOX_OFF": 16,
+      "RT_EXECUTION_OFF": 32,
+      "RT_TEAM_OFF": 48,
+      "RT_BUILD_OFF": 64
+    }
+  },
+  "b5c385741a29dc552a10b41b21521269df8e0c1957537a58ab52a31afd3146b5": {
+    "version": "v0.32.0",
+    "symbolPrefix": "github.com/e2b-dev/infra/packages/orchestrator/pkg/tcpfirewall.",
+    "sites": [
+      {
+        "function": "domainHandler",
+        "offset": 630,
+        "program": "domain_allow"
+      },
+      {
+        "function": "domainHandler",
+        "offset": 1298,
+        "program": "domain_block"
+      },
+      {
+        "function": "cidrOnlyHandler",
+        "offset": 557,
+        "program": "cidr_allow"
+      },
+      {
+        "function": "cidrOnlyHandler",
+        "offset": 814,
+        "program": "cidr_block"
+      }
+    ],
+    "defines": {
+      "HOST_PTR_OFF": -32,
+      "HOST_LEN_OFF": -184,
+      "CONN_FRAME_OFF": 16,
+      "CONN_SBX_OFF": 16,
+      "CONN_IP_OFF": 24,
+      "CONN_PORT_OFF": 48,
+      "CONN_PORT_SIZE": 8,
+      "SBX_METADATA_OFF": 8,
+      "METADATA_RUNTIME_OFF": 32,
+      "RT_TEMPLATE_OFF": 0,
+      "RT_SANDBOX_OFF": 16,
+      "RT_EXECUTION_OFF": 32,
+      "RT_TEAM_OFF": 48,
+      "RT_BUILD_OFF": 64
+    }
+  }
+}

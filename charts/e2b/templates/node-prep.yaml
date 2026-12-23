@@ -1,0 +1,99 @@
+{{- /*
+新节点加入时，kubelet 启动早于 hugepages 预留，节点 allocatable 中 hugepages-2Mi 为 0，
+orchestrator（申请 hugepages）就无法调度。node-prep 在沙箱/构建节点上：
+  1. 执行 host-setup（预留 hugepages、加载 nbd）；
+  2. 若 allocatable 仍为 0，重启 kubelet 让其重新上报；
+  3. 给节点打 scale-down-disabled 注解，避免 cluster-autoscaler 缩掉承载沙箱的节点。
+*/ -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-prep
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+    app.kubernetes.io/name: node-prep
+spec:
+  selector:
+    matchLabels: { app.kubernetes.io/name: node-prep }
+  template:
+    metadata:
+      labels: {{- include "e2b.labels" . | nindent 8 }}
+        app.kubernetes.io/name: node-prep
+    spec:
+      serviceAccountName: node-prep
+      hostPID: true
+      priorityClassName: system-node-critical
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: {{ .Values.nodeRole.labelKey }}
+                    operator: In
+                    values: [{{ .Values.nodeRole.orchestrator }}, {{ .Values.nodeRole.builder }}]
+      tolerations:
+        - { key: {{ .Values.nodeRole.labelKey }}, operator: Exists, effect: NoSchedule }
+      containers:
+        - name: node-prep
+          image: {{ .Values.images.tools }}
+          securityContext: { privileged: true }
+          env:
+            - name: NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+            - { name: HUGEPAGES, value: {{ .Values.sandboxNode.hugepages | quote }} }
+            - { name: NBDS_MAX, value: {{ .Values.sandboxNode.nbdsMax | quote }} }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -uo pipefail
+              SA=/var/run/secrets/kubernetes.io/serviceaccount
+              kube() {
+                curl -sf --connect-timeout 5 --max-time 15 --cacert "$SA/ca.crt" -H "Authorization: Bearer $(cat "$SA/token")" \
+                  "https://kubernetes.default.svc/api/v1/nodes/$NODE_NAME" "$@"
+              }
+              # kubelet 上报的 allocatable（如 4Gi / 16384Mi）换算成 MiB。
+              hp() {
+                kube | jq -r '.status.allocatable["hugepages-2Mi"] // "0"' | awk '
+                  /Gi$/ { print int($0) * 1024; next }
+                  /Mi$/ { print int($0); next }
+                  { print int($0 / 1048576) }'
+              }
+              # 宿主机实际预留的页数（内存碎片可能导致少于 HUGEPAGES）。
+              host_mi() { echo $(( $(cat /proc/sys/vm/nr_hugepages) * 2 )); }
+              nsenter -t 1 -m -u -i -n -p -- /bin/bash -s < /opt/e2b/scripts/host-setup.sh || echo "node-prep: host-setup failed"
+              # 只在启动时设置一次（orch-autoscaler 缩容时会去掉它），失败则重试：
+              # 集群刚启动时 API server 可能暂时不可达。
+              for i in $(seq 1 30); do
+                kube -X PATCH -H 'Content-Type: application/merge-patch+json' \
+                  -d '{"metadata":{"annotations":{"cluster-autoscaler.kubernetes.io/scale-down-disabled":"true"}}}' >/dev/null \
+                  && { echo "node-prep: scale-down-disabled set on $NODE_NAME"; break; }
+                echo "node-prep: set scale-down-disabled failed (attempt $i), retrying"; sleep 10
+              done
+              restarts=0
+              while :; do
+                # 读不到节点对象时不能判定为不一致，否则 API server 故障期间会反复重启 kubelet。
+                if ! v="$(hp)" || [ -z "$v" ]; then
+                  echo "node-prep: read node $NODE_NAME failed, retrying"; sleep 60; continue
+                fi
+                want="$(host_mi)"
+                # kubelet 只在启动时读取 hugepages。新节点上它早于 host-setup 启动，
+                # 修改 sandboxNode.hugepages 后同样需要重启，否则 allocatable 与宿主机不一致。
+                if [ "$want" -gt 0 ] && [ "$v" != "$want" ]; then
+                  # 重启几次仍不一致说明重启解决不了，停止重启，等人工排查。
+                  if [ "$restarts" -lt 3 ]; then
+                    restarts=$((restarts + 1))
+                    echo "node-prep: $NODE_NAME allocatable hugepages-2Mi=${v}Mi, host=${want}Mi, restarting kubelet ($restarts/3)"
+                    nsenter -t 1 -m -u -i -n -p -- systemctl restart kubelet
+                    sleep 60
+                    continue
+                  fi
+                  echo "node-prep: $NODE_NAME allocatable hugepages-2Mi=${v}Mi still differs from host=${want}Mi, not restarting again"
+                else
+                  restarts=0
+                  echo "node-prep: $NODE_NAME allocatable hugepages-2Mi=${v}Mi"
+                fi
+                sleep 600
+              done

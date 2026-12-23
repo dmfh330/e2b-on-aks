@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<!-- Read-only account for the dashboard (Observability pages). It can only SELECT from the E2B tables (default),
+     the OpenTelemetry service metrics (otel) and a few system tables used for storage statistics.
+     readonly=1 also stops the client from changing settings, so the limits below always apply. -->
+<clickhouse>
+    <profiles>
+        <dashboard_readonly>
+            <readonly>1</readonly>
+            <max_execution_time>30</max_execution_time>
+            <max_memory_usage>1000000000</max_memory_usage>
+            <max_result_rows>200000</max_result_rows>
+            <result_overflow_mode>throw</result_overflow_mode>
+            <max_concurrent_queries_for_user>16</max_concurrent_queries_for_user>
+            <output_format_json_quote_64bit_integers>0</output_format_json_quote_64bit_integers>
+            <output_format_json_quote_decimals>0</output_format_json_quote_decimals>
+        </dashboard_readonly>
+    </profiles>
+    <users>
+        <dashboard>
+            <password from_env="CLICKHOUSE_DASHBOARD_PASSWORD"/>
+            <profile>dashboard_readonly</profile>
+            <quota>default</quota>
+            <networks>
+                <ip>::/0</ip>
+            </networks>
+            <grants>
+                <query>GRANT SELECT ON default.*</query>
+                <query>GRANT SELECT ON otel.*</query>
+                <query>GRANT SELECT ON system.parts</query>
+                <query>GRANT SELECT ON system.tables</query>
+            </grants>
+        </dashboard>
+    </users>
+</clickhouse>

@@ -1,0 +1,157 @@
+{{- /*
+build 节点池空闲回收。上游在没有 template-manager 时直接返回 503，DaemonSet 也不会触发从零扩容，
+因此不能靠 min_count=0 或 cluster-autoscaler 按需唤醒：构建前由 scripts/build-pool.sh start 启动节点池并写入租约，
+本 CronJob 在租约过期且 active_template_builds 为 0 时停止节点池。
+*/ -}}
+{{- with .Values.buildReaper }}
+{{- if .enabled }}
+{{- $idle := int .idleMinutes }}
+{{- if lt $idle 15 }}
+{{- fail "buildReaper.idleMinutes 至少为 15" }}
+{{- end }}
+{{- range $k := list "clientId" "subscriptionId" "resourceGroup" "clusterName" "agentPool" }}
+{{- if not (index $.Values.buildReaper $k) }}
+{{- fail (printf "buildReaper.%s 必填" $k) }}
+{{- end }}
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: build-pool-reaper
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+  annotations:
+    azure.workload.identity/client-id: {{ .clientId | quote }}
+automountServiceAccountToken: false
+---
+# 只能读取租约 ConfigMap：停池前通过 API 读取最新值，避免使用 Pod 启动时的旧快照。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: build-pool-reaper
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [build-pool-lease]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: build-pool-reaper
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: build-pool-reaper
+subjects:
+  - kind: ServiceAccount
+    name: build-pool-reaper
+    namespace: {{ $.Release.Namespace }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: build-pool-reaper
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+    app.kubernetes.io/name: build-pool-reaper
+spec:
+  schedule: {{ .schedule | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 120
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels: {{- include "e2b.labels" $ | nindent 12 }}
+            app.kubernetes.io/name: build-pool-reaper
+            azure.workload.identity/use: "true"
+        spec:
+          serviceAccountName: build-pool-reaper
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          nodeSelector:
+            {{ $.Values.nodeRole.labelKey }}: {{ $.Values.nodeRole.system }}
+          volumes:
+            - name: work
+              emptyDir: {}
+          initContainers:
+            - name: active-builds
+              image: {{ $.Values.images.postgresClient }}
+              env:
+                - name: PGDATABASE
+                  valueFrom:
+                    secretKeyRef: { name: {{ $.Values.existingSecret }}, key: POSTGRES_CONNECTION_STRING }
+                - { name: PGOPTIONS, value: "-c default_transaction_read_only=on -c statement_timeout=10000" }
+              command: [sh, -ec]
+              args:
+                - |
+                  case "$PGDATABASE" in
+                    *sslrootcert=*) ;;
+                    *sslmode=verify-*) export PGSSLROOTCERT=system ;;
+                  esac
+                  # 统计 1 天内在构建节点上运行的构建，以及 30 分钟内尚在上传文件的 pending 构建。上游只在同一模板
+                  # 同一标签再次构建时作废旧的 pending 记录，被放弃的 pending 记录会永久留在 active_template_builds。
+                  psql -XAt -v ON_ERROR_STOP=1 -d "$PGDATABASE" -c "select count(*) from public.active_template_builds a join public.env_builds b on b.id = a.build_id where (b.status_group = 'in_progress' and a.created_at > now() - interval '1 day') or (b.status_group = 'pending' and a.created_at > now() - interval '30 minutes')" > /work/active
+              volumeMounts: [{ name: work, mountPath: /work }]
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { memory: 64Mi }
+          containers:
+            - name: reaper
+              image: {{ $.Values.images.azureCli }}
+              env:
+                - { name: SUBSCRIPTION_ID, value: {{ .subscriptionId | quote }} }
+                - { name: RESOURCE_GROUP, value: {{ .resourceGroup | quote }} }
+                - { name: CLUSTER_NAME, value: {{ .clusterName | quote }} }
+                - { name: AGENT_POOL, value: {{ .agentPool | quote }} }
+              command: [bash, -euo, pipefail, -c]
+              args:
+                - |
+                  # 租约由 scripts/build-pool.sh start 创建，chart 不管理；不存在（404）时视为已过期，
+                  # 其他读取错误直接退出，不停池。
+                  lease_until() {
+                    local sa=/var/run/secrets/kubernetes.io/serviceaccount code
+                    code=$(curl -s --connect-timeout 5 --max-time 15 -o /work/lease -w '%{http_code}' \
+                      --cacert $sa/ca.crt -H "Authorization: Bearer $(cat $sa/token)" \
+                      "https://kubernetes.default.svc/api/v1/namespaces/$(cat $sa/namespace)/configmaps/build-pool-lease") || code=000
+                    case $code in
+                      404) echo 0 ;;
+                      200) python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["until"])' </work/lease ;;
+                      *) echo "read lease failed: HTTP $code" >&2; return 1 ;;
+                    esac
+                  }
+                  check_lease() {
+                    local until now
+                    until=$(lease_until); now=$(date +%s)
+                    [[ $until =~ ^[0-9]+$ ]] || { echo "invalid lease '$until'"; exit 1; }
+                    echo "lease_remaining=$((until - now))s"
+                    if (( until > now )); then echo 'keep build pool'; exit 0; fi
+                  }
+                  active=$(cat /work/active)
+                  [[ $active =~ ^[0-9]+$ ]] || { echo "invalid active_template_builds '$active'"; exit 1; }
+                  echo "active_template_builds=$active"
+                  if (( active > 0 )); then echo 'keep build pool'; exit 0; fi
+                  check_lease
+                  az login --service-principal -u "$AZURE_CLIENT_ID" -t "$AZURE_TENANT_ID" \
+                    --federated-token "$(cat "$AZURE_FEDERATED_TOKEN_FILE")" --allow-no-subscriptions -o none
+                  pool=(--subscription "$SUBSCRIPTION_ID" -g "$RESOURCE_GROUP" --cluster-name "$CLUSTER_NAME" -n "$AGENT_POOL" --only-show-errors)
+                  state=$(az aks nodepool show "${pool[@]}" --query '[powerState.code, provisioningState]' -o tsv | tr '\t\n' '  ')
+                  echo "pool state: $state"
+                  [[ $state == 'Running Succeeded ' ]] || exit 0
+                  # 登录和查询要几十秒，期间可能有人执行了 build-pool.sh start；停池前再读一次最新租约。
+                  check_lease
+                  az aks nodepool stop "${pool[@]}" --no-wait -o none
+                  echo "stop requested for $AGENT_POOL"
+              volumeMounts:
+                - { name: work, mountPath: /work }
+              resources:
+                requests: { cpu: 50m, memory: 128Mi }
+                limits: { memory: 384Mi }
+{{- end }}
+{{- end }}

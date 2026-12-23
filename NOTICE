@@ -1,0 +1,11 @@
+E2B on AKS
+Copyright 2026 E2B on AKS contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party material not covered by that license:
+- dashboard/public/azure-icons/ contains Microsoft Azure Architecture Icons,
+  used under Microsoft's terms: https://learn.microsoft.com/azure/architecture/icons/
+- "Azure" and "Microsoft" are trademarks of the Microsoft group of companies.
+  "E2B" belongs to its respective owner. This project is not affiliated with
+  or endorsed by either.

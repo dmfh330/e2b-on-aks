@@ -1,0 +1,151 @@
+{{- $domain := include "e2b.domain" . -}}
+{{- $tls := include "e2b.tlsEnabled" . -}}
+{{- $in := .Values.ingress -}}
+{{- $listener := ternary "https" "http" (not (empty $tls)) -}}
+# 入口：Envoy Gateway（Gateway API）。控制器由 terraform/platform 安装，这里定义 Envoy 代理、Gateway 和路由。
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: {{ .Release.Namespace }}-envoy
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+# Envoy 代理（数据面）：Deployment 与 LoadBalancer Service 由控制器在 envoy-gateway-system 中生成。
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: e2b
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        replicas: {{ $in.envoy.replicas }}
+        pod:
+          nodeSelector: { {{ .Values.nodeRole.labelKey }}: {{ .Values.nodeRole.system }} }
+          topologySpreadConstraints:
+            - maxSkew: 1
+              topologyKey: kubernetes.io/hostname
+              whenUnsatisfiable: ScheduleAnyway
+              labelSelector:
+                matchLabels:
+                  gateway.envoyproxy.io/owning-gateway-name: e2b
+                  gateway.envoyproxy.io/owning-gateway-namespace: {{ .Release.Namespace }}
+        container:
+          resources: {{- toYaml $in.envoy.resources | nindent 12 }}
+      {{- if gt (int $in.envoy.replicas) 1 }}
+      envoyPDB:
+        maxUnavailable: 1
+      {{- end }}
+      # 绑定 infra 创建的静态公网 IP（按名称查找）。externalTrafficPolicy=Local 保留客户端源地址，
+      # Azure LB 探测 healthCheckNodePort，只把流量送到运行 Envoy 的 system 节点。
+      envoyService:
+        type: LoadBalancer
+        externalTrafficPolicy: Local
+        annotations:
+          service.beta.kubernetes.io/azure-pip-name: {{ required "ingress.publicIP.name 必填" $in.publicIP.name | quote }}
+          service.beta.kubernetes.io/azure-load-balancer-resource-group: {{ required "ingress.publicIP.resourceGroup 必填" $in.publicIP.resourceGroup | quote }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: e2b
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+spec:
+  gatewayClassName: {{ .Release.Namespace }}-envoy
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: e2b
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes: { namespaces: { from: Same } }
+    {{- if $tls }}
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: {{ printf "*.%s" $domain | quote }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - { kind: Secret, name: e2b-wildcard-tls }
+      allowedRoutes: { namespaces: { from: Same } }
+    {{- end }}
+---
+# 沙箱长连接（命令流、PTY、文件传输）：Envoy 默认的流空闲超时是 5 分钟。
+# E2B SDK 会带 lang_version、package_version、sdk_runtime 等含下划线的请求头，
+# Envoy Gateway 默认直接以 400 拒绝这类请求，SDK 解析不了纯文本响应体，创建沙箱就会失败。
+# 后端都是 Go 服务，不会把下划线折算成连字符，原样放行没有请求头伪造的风险。
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: e2b
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+spec:
+  targetRefs:
+    - { group: gateway.networking.k8s.io, kind: Gateway, name: e2b }
+  headers:
+    withUnderscoresAction: Allow
+  timeout:
+    http:
+      streamIdleTimeout: {{ $in.streamIdleTimeout | quote }}
+---
+# 路由的 timeouts.request: 0s 关闭 Envoy 默认的 15 秒总超时，只靠上面的流空闲超时回收连接。
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: api
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - { name: e2b, sectionName: {{ $listener }} }
+  hostnames: [{{ printf "api.%s" $domain | quote }}]
+  rules:
+    - backendRefs:
+        - { name: api, port: 80 }
+      timeouts: { request: 0s }
+      {{- if and (not $tls) .Values.api.internalLoadBalancer.ip }}
+      # 纯 HTTP 入口不接受管理员令牌：丢弃该请求头，管理接口只能经 VNet 或 port-forward 访问。
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier: { remove: [X-Admin-Token] }
+      {{- end }}
+---
+# 沙箱流量：<port>-<sandboxID>.<domain> → client-proxy。精确主机名 api.<domain> 优先于这里的通配符。
+# 无域名模式：SDK 设置 E2B_SANDBOX_URL=http://<ingressIP>，Host 是裸 IP，靠 E2b-Sandbox-Id 头路由，
+# 所以不限定主机名，匹配所有未命中 api 的请求。
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: sandbox
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - { name: e2b, sectionName: {{ $listener }} }
+  {{- if $tls }}
+  hostnames: [{{ printf "*.%s" $domain | quote }}]
+  {{- end }}
+  rules:
+    - backendRefs:
+        - { name: client-proxy, port: 80 }
+      timeouts: { request: 0s }
+{{- if $tls }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: https-redirect
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - { name: e2b, sectionName: http }
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect: { scheme: https, statusCode: 301 }
+{{- end }}

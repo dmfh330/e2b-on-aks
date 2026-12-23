@@ -1,0 +1,98 @@
+# Derived from e2b-dev/runtime (formerly e2b-dev/infra) embed/kubernetes/config/otel-collector.yaml (Apache License 2.0).
+# Changes: the metric filters use OTTL conditions (0.167.0 dropped include/exclude); the collector runs as its own Deployment behind a fixed ClusterIP instead of a loopback sidecar,
+# so the receiver and health check listen on all interfaces; ClickHouse is reached through its Service
+# and the password comes from the environment (e2b-secrets).
+#
+# It keeps the e2b.* metrics and writes them into the metrics_gauge / metrics_sum tables the
+# clickhouse-migrator creates; the api's metrics endpoints (/teams/{id}/metrics, /sandboxes/{id}/metrics)
+# read what those two feed.
+# Addition (not upstream): every other metric (api.*, orchestrator.*, client_proxy.*, template.*, ...) goes to
+# the separate database "otel" (otel_metrics_gauge / _sum / _histogram / ..., schema created by the exporter,
+# 7-day TTL) for the dashboard's Observability pages; so do sandbox-node-collector's sandbox.host.* metrics. E2B's own tables are not touched. Traces and logs are dropped.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 100
+      # Addition (not upstream): sandbox-node-collector pushes host-side per-sandbox disk and network metrics here.
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch:
+    timeout: 5s
+
+  batch/clickhouse:
+    timeout: 5s
+    send_batch_size: 50000
+
+  # The legacy include/exclude match config was removed in 0.167.0; these OTTL conditions
+  # drop what the old (unanchored) regexp did not keep.
+  filter/external_metrics:
+    error_mode: ignore
+    metric_conditions:
+      - 'not IsMatch(metric.name, "e2b.*")'
+
+  # Everything the e2b.* pipeline does not keep.
+  filter/service_metrics:
+    error_mode: ignore
+    metric_conditions:
+      - 'IsMatch(metric.name, "e2b.*")'
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+exporters:
+  clickhouse:
+    endpoint: tcp://clickhouse:9000
+    database: default
+    username: clickhouse
+    password: ${env:CLICKHOUSE_PASSWORD}
+    async_insert: true
+    create_schema: false
+    metrics_tables:
+      gauge:
+        name: metrics_gauge
+      sum:
+        name: metrics_sum
+
+  # Service metrics for the dashboard, in their own database so they never mix with the migrator's schema.
+  clickhouse/otel:
+    endpoint: tcp://clickhouse:9000
+    database: otel
+    username: clickhouse
+    password: ${env:CLICKHOUSE_PASSWORD}
+    async_insert: true
+    create_schema: true
+    ttl: 168h
+
+  # Accepts traces and logs and discards them. Without a pipeline for them the receiver would
+  # answer Unimplemented, and every service would log each batch it refused.
+  nop:
+
+service:
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      level: none
+  extensions: [health_check]
+  pipelines:
+    metrics/external:
+      receivers: [otlp]
+      processors: [filter/external_metrics, batch/clickhouse]
+      exporters: [clickhouse]
+    metrics/service:
+      receivers: [otlp]
+      processors: [filter/service_metrics, batch/clickhouse]
+      exporters: [clickhouse/otel]
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [nop]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [nop]

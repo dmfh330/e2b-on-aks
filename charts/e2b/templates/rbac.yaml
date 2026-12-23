@@ -1,0 +1,61 @@
+# api 通过列举 Pod 发现 orchestrator / template-manager（HostIP:5008）。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: api-discovery
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: api-discovery
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: api-discovery
+subjects:
+  - kind: ServiceAccount
+    name: api
+    namespace: {{ .Release.Namespace }}
+---
+# node-prep 读取节点 allocatable、给节点打注解。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: node-prep
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Namespace }}-e2b-node-prep
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-e2b-node-prep
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Namespace }}-e2b-node-prep
+subjects:
+  - kind: ServiceAccount
+    name: node-prep
+    namespace: {{ .Release.Namespace }}

@@ -1,0 +1,185 @@
+{{- $collector := .Values.sandboxNodeCollector }}
+{{- $metrics := and $collector.metrics.enabled .Values.otelCollector.enabled }}
+{{- $audit := $collector.egressAudit.enabled }}
+{{- if or $metrics $audit }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sandbox-node-collector
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+data:
+  {{- if $metrics }}
+  metrics.sh: |
+{{ .Files.Get "files/metrics.sh" | indent 4 }}
+  {{- end }}
+  {{- if $audit }}
+{{ (.Files.Glob "files/egress-*").AsConfig | indent 2 }}
+  {{- end }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: sandbox-node-collector
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+    app.kubernetes.io/name: sandbox-node-collector
+spec:
+  selector:
+    matchLabels: { app.kubernetes.io/name: sandbox-node-collector }
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sandbox-node-collector
+        {{- include "e2b.labels" . | nindent 8 }}
+      annotations:
+        {{- if $metrics }}
+        checksum/metrics: {{ .Files.Get "files/metrics.sh" | sha256sum }}
+        {{- end }}
+        {{- if $audit }}
+        checksum/audit: {{ (.Files.Glob "files/egress-*").AsConfig | sha256sum }}
+        {{- end }}
+    spec:
+      hostPID: true
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector: { {{ .Values.nodeRole.labelKey }}: {{ .Values.nodeRole.orchestrator }} }
+      tolerations:
+        - { key: {{ .Values.nodeRole.labelKey }}, operator: Exists, effect: NoSchedule }
+      containers:
+        {{- if $metrics }}
+        - name: metrics
+          image: {{ .Values.images.tools }}
+          command: [/bin/bash, /collector/metrics.sh]
+          env:
+            - name: NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+            - { name: OTLP_ENDPOINT, value: "http://otel-collector:4318/v1/metrics" }
+            - { name: INTERVAL, value: {{ $collector.metrics.intervalSeconds | quote }} }
+            - { name: HOST_SYS, value: /host/sys }
+          securityContext:
+            runAsUser: 0
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL], add: [SYS_PTRACE] }
+            appArmorProfile: { type: Unconfined }
+            seccompProfile: { type: RuntimeDefault }
+          readinessProbe:
+            exec: { command: [test, -f, /tmp/metrics-ready] }
+            periodSeconds: 5
+          resources: {{- toYaml $collector.metrics.resources | nindent 12 }}
+          volumeMounts:
+            - { name: code, mountPath: /collector, readOnly: true }
+            - { name: sys, mountPath: /host/sys, readOnly: true }
+            - { name: metrics-tmp, mountPath: /tmp }
+        {{- end }}
+        {{- if $audit }}
+        - name: tracer
+          image: {{ .Values.images.auditUbuntu }}
+          command: [/usr/bin/python3, -I, -B, -u, /collector/egress-collector.py]
+          env:
+            - name: NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+          securityContext:
+            runAsUser: 0
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            # AKS Ubuntu requires SYS_ADMIN to open this host-wide uprobe.
+            capabilities: { drop: [ALL], add: [SYS_ADMIN, BPF, PERFMON, SYS_PTRACE, SYS_RESOURCE, DAC_READ_SEARCH] }
+            appArmorProfile: { type: Unconfined }
+            seccompProfile: { type: Unconfined }
+          readinessProbe:
+            exec: { command: [test, -f, /state/attached] }
+            periodSeconds: 3
+          resources:
+            requests: { cpu: 20m, memory: 96Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          volumeMounts:
+            - { name: code, mountPath: /collector, readOnly: true }
+            - { name: queue, mountPath: /queue }
+            - { name: state, mountPath: /state }
+            - { name: usr, mountPath: /usr, readOnly: true }
+            - { name: artifacts, mountPath: /var/lib/e2b/bin, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+        - name: writer
+          image: {{ .Values.images.tools }}
+          command: [/bin/bash, /collector/egress-send.sh]
+          env:
+            {{- include "e2b.secretEnv" (list . "AUDIT_PASSWORD" "CLICKHOUSE_EGRESS_PASSWORD") | nindent 12 }}
+          # 检查本地队列，不阻塞首次安装的 post-install 数据库授权。
+          readinessProbe:
+            exec: { command: [/bin/bash, -c, "test -r /queue && test -w /queue && test -x /queue"] }
+            periodSeconds: 10
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+            seccompProfile: { type: RuntimeDefault }
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { cpu: 200m, memory: 64Mi }
+          volumeMounts:
+            - { name: code, mountPath: /collector, readOnly: true }
+            - { name: queue, mountPath: /queue }
+        {{- end }}
+      volumes:
+        - name: code
+          configMap: { name: sandbox-node-collector }
+        {{- if $metrics }}
+        - name: sys
+          hostPath: { path: /sys, type: Directory }
+        - name: metrics-tmp
+          emptyDir: { medium: Memory, sizeLimit: 16Mi }
+        {{- end }}
+        {{- if $audit }}
+        - name: queue
+          hostPath: { path: /var/lib/e2b/egress-audit-queue, type: DirectoryOrCreate }
+        - name: state
+          emptyDir: { medium: Memory }
+        # AKS Ubuntu supplies matching Python/BCC, kernel headers and modules.
+        - name: usr
+          hostPath: { path: /usr, type: Directory }
+        - name: artifacts
+          hostPath: { path: /var/lib/e2b/bin, type: Directory }
+        - name: tmp
+          emptyDir: { sizeLimit: 64Mi }
+        {{- end }}
+{{- end }}
+{{- if $audit }}
+---
+# 上游迁移创建表之后再授权。写入本地 MergeTree；现有 Distributed 表直接读到这些记录。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: egress-audit-db
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "3"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      nodeSelector: { {{ .Values.nodeRole.labelKey }}: {{ .Values.nodeRole.system }} }
+      containers:
+        - name: configure
+          image: {{ .Values.images.clickhouse }}
+          resources: {{- toYaml .Values.jobs.resources | nindent 12 }}
+          command: [/bin/bash, -ec]
+          args:
+            - |
+              hash=$(printf %s "$AUDIT_PASSWORD" | sha256sum | cut -d' ' -f1)
+              clickhouse-client --host clickhouse --user clickhouse --multiquery <<SQL
+              CREATE USER IF NOT EXISTS egress_audit_writer IDENTIFIED WITH sha256_hash BY '$hash';
+              ALTER USER egress_audit_writer IDENTIFIED WITH sha256_hash BY '$hash';
+              GRANT INSERT ON default.sandbox_egress_local TO egress_audit_writer;
+              ALTER TABLE default.sandbox_egress_local MODIFY SETTING non_replicated_deduplication_window=65536;
+              SQL
+          env:
+            {{- include "e2b.secretEnv" (list . "CLICKHOUSE_PASSWORD" "CLICKHOUSE_PASSWORD") | nindent 12 }}
+            {{- include "e2b.secretEnv" (list . "AUDIT_PASSWORD" "CLICKHOUSE_EGRESS_PASSWORD") | nindent 12 }}
+{{- end }}

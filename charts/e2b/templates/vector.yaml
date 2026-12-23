@@ -1,0 +1,67 @@
+# 沙箱日志收集：orchestrator/envd → Vector(:20006) → ClickHouse。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vector-config
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+data:
+  vector.toml: |
+{{ .Files.Get "files/vector.toml" | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vector
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+    app.kubernetes.io/name: vector
+spec:
+  replicas: {{ .Values.vector.replicas }}
+  selector:
+    matchLabels: { app.kubernetes.io/name: vector }
+  template:
+    metadata:
+      labels: {{- include "e2b.labels" . | nindent 8 }}
+        app.kubernetes.io/name: vector
+      annotations:
+        checksum/config: {{ .Files.Get "files/vector.toml" | sha256sum }}
+    spec:
+      nodeSelector: { {{ .Values.nodeRole.labelKey }}: {{ .Values.nodeRole.system }} }
+      containers:
+        - name: vector
+          image: {{ .Values.images.vector }}
+          env:
+            - { name: VECTOR_CONFIG, value: /etc/vector/vector.toml }
+            - { name: VECTOR_LOG, value: warn }
+          ports:
+            - { name: logs, containerPort: 20006 }
+            - { name: health, containerPort: 44313 }
+          volumeMounts:
+            - { name: config, mountPath: /etc/vector/vector.toml, subPath: vector.toml }
+            - { name: data, mountPath: /var/lib/vector }
+            # vector.toml 的 directory secret 后端从这里读取 SECRET[k8s.CLICKHOUSE_PASSWORD]。
+            - { name: secrets, mountPath: /etc/vector/secrets, readOnly: true }
+          readinessProbe:
+            httpGet: { port: 44313, path: /health }
+            periodSeconds: 10
+          resources: {{- toYaml .Values.vector.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap: { name: vector-config }
+        - name: data
+          emptyDir: {}
+        - name: secrets
+          secret:
+            secretName: {{ .Values.existingSecret }}
+            items:
+              - { key: CLICKHOUSE_PASSWORD, path: CLICKHOUSE_PASSWORD }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vector
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+spec:
+  clusterIP: {{ .Values.fixedClusterIPs.vector }}
+  selector: { app.kubernetes.io/name: vector }
+  ports:
+    - { name: logs, port: 20006, targetPort: 20006 }

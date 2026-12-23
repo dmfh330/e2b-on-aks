@@ -1,0 +1,181 @@
+{{- /*
+orchestrator 节点池自动伸缩（见 files/orch-autoscaler.py 与 docs/zh/operations.md）。
+沙箱是宿主机上的 Firecracker 进程，Kubernetes 看不到它们的资源，cluster-autoscaler 无法据此扩缩容：
+  - orch-capacity：占位 Deployment，每个 orchestrator 节点一个 Pod（彼此反亲和），副本数 = 期望节点数，
+    多出的 Pod Pending 触发 cluster-autoscaler 加节点；
+  - orch-autoscaler：读取 E2B /nodes 的内存需求，调整占位副本；缩容时先把节点设为 standby，
+    等沙箱清零后再交给 cluster-autoscaler 删除。
+*/ -}}
+{{- with .Values.orchAutoscaler }}
+{{- if .enabled }}
+{{- $pool := required "orchAutoscaler.agentPool 必填" .agentPool }}
+{{- if not (regexMatch "^[a-z][a-z0-9]{0,11}$" $pool) }}
+{{- fail "orchAutoscaler.agentPool 必须是有效的 AKS Linux 节点池名" }}
+{{- end }}
+{{- $min := int .minNodes }}
+{{- $max := int .maxNodes }}
+{{- if or (lt $min 1) (lt $max $min) }}
+{{- fail "orchAutoscaler: 需要 1 <= minNodes <= maxNodes" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orch-capacity
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+    app.kubernetes.io/name: orch-capacity
+spec:
+  # 不写 replicas：副本数由 orch-autoscaler 维护，helm upgrade 不会把它改回去。
+  # 强反亲和下滚动更新若额外创建一个占位 Pod，会误触发节点扩容。
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 0, maxUnavailable: 1 }
+  selector:
+    matchLabels: { app.kubernetes.io/name: orch-capacity }
+  template:
+    metadata:
+      labels: {{- include "e2b.labels" $ | nindent 8 }}
+        app.kubernetes.io/name: orch-capacity
+      annotations:
+        # 只有 orch-autoscaler 减副本时才删除它；cluster-autoscaler 不会为了缩容驱逐它。
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+    spec:
+      nodeSelector:
+        {{ $.Values.nodeRole.labelKey }}: {{ $.Values.nodeRole.orchestrator }}
+        agentpool: {{ $pool | quote }}
+      tolerations:
+        - { key: {{ $.Values.nodeRole.labelKey }}, operator: Equal, value: {{ $.Values.nodeRole.orchestrator }}, effect: NoSchedule }
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: { app.kubernetes.io/name: orch-capacity }
+              topologyKey: kubernetes.io/hostname
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: pause
+          image: {{ $.Values.images.pause }}
+          resources:
+            requests: { cpu: 1m, memory: 8Mi }
+            limits: { memory: 16Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65535
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: orch-autoscaler
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+data:
+  orch-autoscaler.py: |
+{{ $.Files.Get "files/orch-autoscaler.py" | indent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orch-autoscaler
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+    app.kubernetes.io/name: orch-autoscaler
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: orch-autoscaler }
+  template:
+    metadata:
+      labels: {{- include "e2b.labels" $ | nindent 8 }}
+        app.kubernetes.io/name: orch-autoscaler
+      annotations:
+        checksum/script: {{ $.Files.Get "files/orch-autoscaler.py" | sha256sum }}
+    spec:
+      serviceAccountName: orch-autoscaler
+      nodeSelector: { {{ $.Values.nodeRole.labelKey }}: {{ $.Values.nodeRole.system }} }
+      containers:
+        - name: orch-autoscaler
+          image: {{ $.Values.images.python }}
+          command: [python3, -u, /app/orch-autoscaler.py]
+          env:
+            - { name: E2B_API, value: "http://api" }
+            {{- include "e2b.secretEnv" (list $ "ADMIN_TOKEN" "ADMIN_TOKEN") | nindent 12 }}
+            - { name: ROLE_LABEL_KEY, value: {{ $.Values.nodeRole.labelKey | quote }} }
+            - { name: ROLE_LABEL_VALUE, value: {{ $.Values.nodeRole.orchestrator | quote }} }
+            - { name: AGENT_POOL, value: {{ $pool | quote }} }
+            - { name: MIN_NODES, value: {{ $min | quote }} }
+            - { name: MAX_NODES, value: {{ $max | quote }} }
+            - { name: HUGEPAGES, value: {{ $.Values.sandboxNode.hugepages | quote }} }
+            - { name: HEADROOM_GIB, value: {{ .headroomGiB | quote }} }
+            - { name: SCALE_DOWN_ENABLED, value: {{ .scaleDown.enabled | toString | quote }} }
+            - { name: SCALE_DOWN_DELAY_MINUTES, value: {{ .scaleDown.delayMinutes | quote }} }
+            - { name: DRAIN_TIMEOUT_MINUTES, value: {{ .scaleDown.drainTimeoutMinutes | quote }} }
+            - { name: INTERVAL_SECONDS, value: {{ .intervalSeconds | quote }} }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65534
+          volumeMounts:
+            - { name: script, mountPath: /app, readOnly: true }
+      volumes:
+        - name: script
+          configMap: { name: orch-autoscaler }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: orch-autoscaler
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: orch-autoscaler
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [orch-capacity]
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [deployments/scale]
+    resourceNames: [orch-capacity]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: orch-autoscaler
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: orch-autoscaler }
+subjects:
+  - { kind: ServiceAccount, name: orch-autoscaler, namespace: {{ $.Release.Namespace }} }
+---
+# 读取 orchestrator 节点，写缩容状态注解、cordon。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $.Release.Namespace }}-e2b-orch-autoscaler
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $.Release.Namespace }}-e2b-orch-autoscaler
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $.Release.Namespace }}-e2b-orch-autoscaler }
+subjects:
+  - { kind: ServiceAccount, name: orch-autoscaler, namespace: {{ $.Release.Namespace }} }
+{{- end }}
+{{- end }}

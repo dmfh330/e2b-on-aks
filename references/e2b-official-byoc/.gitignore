@@ -1,0 +1,37 @@
+# Terraform 本地缓存、状态和执行计划
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.tfstate.lock.info
+*.tfplan
+*.tfplan.*
+tfplan
+crash.log
+crash.*.log
+
+# 本地变量、覆盖配置和 Terraform CLI 配置
+*.tfvars
+*.tfvars.json
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# 环境变量和私钥
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# 编辑器、系统文件和日志
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+*.log

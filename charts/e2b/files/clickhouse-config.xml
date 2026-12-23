@@ -1,0 +1,52 @@
+<?xml version="1.0"?>
+<!-- Derived from e2b-dev/runtime (formerly e2b-dev/infra) embed/kubernetes/config/clickhouse-config.xml (Apache License 2.0).
+     Changes: the replica password comes from the environment; listen_host is left to the
+     image's docker_related_config.xml so the server is reachable through its Service;
+     system log tables are limited so they cannot fill the data disk. -->
+<clickhouse>
+    <shutdown_wait_unfinished>60</shutdown_wait_unfinished>
+    <shutdown_wait_unfinished_queries>1</shutdown_wait_unfinished_queries>
+
+    <max_server_memory_usage_to_ram_ratio>0.8</max_server_memory_usage_to_ram_ratio>
+
+    <default_replica_path>/var/lib/clickhouse/tables/{shard}/{database}/{table}</default_replica_path>
+
+    <!-- The migrations create Distributed tables over the cluster named "cluster". -->
+    <remote_servers replace="true">
+        <cluster>
+            <shard>
+                <replica>
+                    <host>localhost</host>
+                    <port>9000</port>
+                    <user>clickhouse</user>
+                    <password from_env="CLICKHOUSE_PASSWORD"/>
+                </replica>
+            </shard>
+        </cluster>
+    </remote_servers>
+
+    <tcp_port>9000</tcp_port>
+
+    <!-- ClickHouse keeps its own system.*_log tables forever by default. The profiling and per-second
+         metric logs are turned off; the logs useful for troubleshooting are kept for 7 days. -->
+    <asynchronous_metric_log remove="1"/>
+    <background_schedule_pool_log remove="1"/>
+    <instrumentation_trace_log remove="1"/>
+    <metric_log remove="1"/>
+    <opentelemetry_span_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <query_metric_log remove="1"/>
+    <query_thread_log remove="1"/>
+    <query_views_log remove="1"/>
+    <text_log remove="1"/>
+    <trace_log remove="1"/>
+    <error_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </error_log>
+    <part_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </part_log>
+    <query_log>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </query_log>
+</clickhouse>

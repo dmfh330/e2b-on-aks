@@ -1,0 +1,228 @@
+# E2B 多节点部署参数。terraform/platform 会覆盖带「由 platform 注入」标记的字段。
+
+# ---- 全局 ----
+environment: prod
+# 由 platform 注入。为空时使用 <ingressIP>.sslip.io + HTTP（仅用于验证，无 TLS）。
+domain: ""
+# 由 platform 注入：ingress 的公网 IP，domain 为空时用于拼 sslip.io 域名。
+ingressIP: ""
+# 预先创建的 Secret（platform 创建），键见 docs/zh/architecture.md。
+existingSecret: e2b-secrets
+
+images:
+  auditUbuntu: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+  api: us-docker.pkg.dev/e2b-artifacts/api/api:v0.32.0
+  dbMigrator: us-docker.pkg.dev/e2b-artifacts/api/db-migrator:v0.32.0
+  clientProxy: us-docker.pkg.dev/e2b-artifacts/client-proxy/client-proxy:v0.32.0
+  clickhouseMigrator: us-docker.pkg.dev/e2b-artifacts/clickhouse-migrator/clickhouse-migrator:v0.32.0
+  tools: us-docker.pkg.dev/e2b-artifacts/embed/tools:v0.32.0
+  nodeE2b: us-docker.pkg.dev/e2b-artifacts/embed/node-e2b:v0.32.0
+  seed: us-docker.pkg.dev/e2b-artifacts/embed/seed:v0.32.0
+  clickhouse: clickhouse/clickhouse-server:26.8.71.3
+  vector: timberio/vector:0.64.0-alpine
+  # 上游 embed/compose 仍为 0.166.0；0.167.0 移除了 filter 处理器的旧 include/exclude 写法，files/otel-collector.yaml 已改用 OTTL 条件。
+  otelCollector: otel/opentelemetry-collector-contrib:0.167.0
+  # db-migrator 的初始化容器（psql）。
+  postgresClient: postgres:19.0-alpine
+  # orch-autoscaler 控制器（只用标准库）与节点池占位 Pod。
+  python: python:3.15.2-alpine3.23
+  pause: registry.k8s.io/pause:3.10.1
+  # build-pool-reaper 通过 Workload Identity 停止 build 节点池。
+  azureCli: mcr.microsoft.com/azure-cli:2.94.1
+
+# 宿主机二进制（fetch-artifacts 从公开 bucket 下载并校验 sha256）。
+artifacts:
+  bucket: https://storage.googleapis.com/e2b-artifact-binaries
+  orchestratorVersion: v0.32.0
+  envdVersion: v0.10.0
+  kernelVersion: vmlinux-6.1.177_5008931
+  firecrackerVersion: v1.17-0.5.0
+  busyboxVersion: 1.36.1
+
+# ---- 外部托管服务（由 platform 注入） ----
+# 非空时，每个节点阻止来自该网段（Pod 网段）的 Pod 访问 Azure 元数据服务和 WireServer，
+# 避免普通 Pod 借用节点的托管身份。hostNetwork 的 Pod（orchestrator 等）不受影响。
+podMetadataBlock: { podCidr: "" }
+# ClickHouse 密码的校验值，变化时重启 ClickHouse。
+clickhouseSecretsChecksum: ""
+# PostgreSQL 由用户自备，连接串只放在 existingSecret 的 POSTGRES_CONNECTION_STRING 中。
+redis:
+  host: ""
+  port: 10000
+storage:
+  accountName: ""
+  templatesContainer: templates
+  buildCacheContainer: build-cache
+# 节点（kubelet）托管身份的 client ID：orchestrator 在宿主机命名空间里经 IMDS 用它访问 Blob。
+kubeletClientId: ""
+
+# orchestrator 运行在宿主机命名空间，读不到集群 DNS，只能用固定 ClusterIP 访问集群内服务。
+# 必须位于 AKS service CIDR 内且不与动态分配冲突（默认 10.96.0.0/16，取低段）。
+fixedClusterIPs:
+  vector: 10.96.0.200
+  clickhouse: 10.96.0.201
+  otelCollector: 10.96.0.202
+
+# ---- 控制平面 ----
+# 默认按最低成本单副本运行；生产环境可通过 .env 的 E2B_VALUES 改为 2（例如 '{"api":{"replicas":2}}'）。
+api:
+  replicas: 1
+  # 给 Dashboard 用的内部负载均衡器（由 platform 注入）。无域名时，设置它会同时让公网入口丢弃管理员令牌。
+  internalLoadBalancer: { ip: "", subnet: "" }
+  resources:
+    requests: { cpu: 500m, memory: 1Gi }
+    limits: { memory: 2Gi }
+
+clientProxy:
+  replicas: 1
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { memory: 1Gi }
+
+# ---- 节点角色 ----
+# 与 terraform/infra/aks.tf 的节点池标签一致；沙箱节点池另有同名 NoSchedule 污点。
+nodeRole:
+  labelKey: e2b.dev/role
+  system: system
+  orchestrator: orchestrator
+  builder: builder
+
+# ---- 沙箱节点 ----
+
+sandboxNode:
+  # 2 MiB 页数，host-setup 写入 vm.nr_hugepages；orchestrator Pod 申请同等数量的 hugepages-2Mi。
+  # 沙箱内存全部来自这个池：可容纳的沙箱数 ≈ hugepages × 2 MiB ÷ 每个沙箱内存（base 模板 512 MiB）。
+  # 默认值适配 D4ds_v6（16 GiB）：预留 6 GiB，约 12 个 512 MiB 沙箱；其余留给系统、orchestrator 与页缓存。
+  # D8ds_v6（32 GiB）可用 8192。platform 会用 .env 的 SANDBOX_HUGEPAGES 覆盖。
+  hugepages: 3072
+  nbdsMax: 64
+  nbdPoolSize: 32
+  minFreeGiB: 20
+  # OnDelete：升级 chart 不会自动重启 orchestrator（重启会结束节点上全部沙箱），由运维逐节点删除 Pod。
+  updateStrategy: OnDelete
+  # 节点上限（对应上游 e2b-settings）：留空使用 orchestrator 默认值
+  # （每节点最多 200 个沙箱、同时启动 3 个、复用网络槽位池 100）。
+  maxSandboxesPerNode: ""
+  maxStartingInstancesPerNode: ""
+  networkReusedSlotsPoolSize: ""
+
+# ---- orchestrator 节点池自动伸缩 ----
+# 沙箱是 Firecracker 进程，cluster-autoscaler 看不到它们的资源占用。orch-autoscaler 按 E2B /nodes
+# 报告的沙箱内存需求调整占位 Pod 数量来驱动扩容，缩容时先把节点设为 standby、等沙箱清零再交给
+# cluster-autoscaler 删除（详见 docs/zh/operations.md「沙箱节点自动伸缩」）。
+orchAutoscaler:
+  enabled: true
+  # 与 terraform/infra/aks.tf 的常规沙箱池名一致；不接管同角色的临时池。
+  agentPool: orch
+  # 节点数范围，须与 AKS orch 节点池的 min_count / max_count 一致；platform 从 infra 输出注入。
+  minNodes: 2
+  maxNodes: 3
+  # 期望节点数 = ceil((沙箱内存需求 + headroomGiB) ÷ 单节点 hugepages)。
+  # 默认 6 GiB ≈ 一个 D4ds_v6 节点的沙箱容量：始终多留一个节点的余量，新节点就绪前（约 5 分钟）仍有地方放沙箱。
+  headroomGiB: 6
+  intervalSeconds: 20
+  scaleDown:
+    enabled: true
+    # 节点数持续多于需求这么久才开始缩容，避免负载短暂回落就缩。
+    delayMinutes: 15
+    # standby 节点等待沙箱自然结束的上限，超时撤销缩容（base 模板沙箱最长运行 1 小时）。
+    drainTimeoutMinutes: 75
+
+# build 节点池空闲回收（见 templates/build-reaper.yaml 与 docs/zh/operations.md「构建池自动回收」）。
+# 无活动构建且租约（ConfigMap build-pool-lease，由 scripts/build-pool.sh start 写入）过期后停止 build 池。
+# Terraform 部署时由 infra 的 BUILD_POOL_AUTO_STOP_MINUTES 控制，以下各项均由 platform 注入。
+buildReaper:
+  enabled: false
+  idleMinutes: 60
+  schedule: "*/5 * * * *"
+  clientId: ""
+  subscriptionId: ""
+  resourceGroup: ""
+  clusterName: ""
+  agentPool: build
+
+# ---- 集群内数据组件 ----
+clickhouse:
+  # 单独使用 chart 时的默认值。Terraform 部署会传入 platform 创建的 e2b-disk（Standard SSD，带组织要求的标签）；
+  # AKS 自带的 managed-csi 等不会给磁盘打标签。storageClass、storageSize 只在首次创建 StatefulSet 时生效，
+  # 已有部署沿用原值（见 _helpers.tpl），扩容改 PVC，见 docs/zh/operations.md。
+  storageClass: managed-csi
+  storageSize: 32Gi
+  resources:
+    requests: { cpu: 500m, memory: 2Gi }
+    limits: { memory: 4Gi }
+  # 内部负载均衡器（HTTP 8123，供 dashboard 经 VNet 读取指标）；ip 为空时不创建。由 platform 注入。
+  # existingSecret 还必须包含 CLICKHOUSE_DASHBOARD_PASSWORD（只读账号 dashboard 的密码）。
+  internalLoadBalancer:
+    ip: ""
+    subnet: ""
+
+vector:
+  replicas: 1
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 512Mi }
+
+# 指标收集（上游内置 OTel Collector）：开启后服务上报 e2b.* 指标并写入 ClickHouse，
+# 控制台 Observability 页面和 API 的 /teams/{id}/metrics、/sandboxes/{id}/metrics 才有数据。
+otelCollector:
+  enabled: true
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 1Gi }
+
+sandboxNodeCollector:
+  # 按沙箱采集宿主机磁盘和网络计数，通过 OTel 写入 ClickHouse。
+  metrics:
+    enabled: true
+    intervalSeconds: 5
+    resources:
+      requests: { cpu: 10m, memory: 32Mi }
+      limits: { memory: 128Mi }
+  # 同一 DaemonSet 的 tracer/writer；独立于 OTel。tracer 只在 orchestrator 二进制的 SHA256
+  # 命中 files/egress-profiles.json 时挂载探针（升级 orchestrator 前用 scripts/derive-egress-profile.py 生成）。
+  egressAudit:
+    enabled: true
+
+# ---- 入口（Envoy Gateway / Gateway API，见 templates/gateway.yaml） ----
+ingress:
+  # Envoy 代理运行在 system 节点；多副本时生成 PDB（maxUnavailable 1）。
+  envoy:
+    replicas: 2
+    resources:
+      requests: { cpu: 100m, memory: 128Mi }
+      limits: { memory: 1Gi }
+  # 由 platform 注入：静态公网 IP 的名称和所在资源组，Envoy 的 LoadBalancer Service 按名称绑定。
+  publicIP:
+    name: ""
+    resourceGroup: ""
+  # 流空闲超时：沙箱长连接（命令流、PTY）在没有任何数据时保持多久。
+  streamIdleTimeout: 3600s
+  tls:
+    # domain 非空时启用：cert-manager 通过 Azure DNS（DNS-01）签发 *.domain 通配符证书。
+    acmeEmail: ""
+    acmeServer: https://acme-v02.api.letsencrypt.org/directory
+    # 由 platform 注入（Azure DNS 区域所在订阅/资源组、cert-manager 身份）。
+    subscriptionId: ""
+    resourceGroup: ""
+    managedIdentityClientId: ""
+
+# Helm hook Job（数据库迁移、seed、团队上限、base 模板构建、审计账号）共用的资源配置。
+jobs:
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { memory: 1Gi }
+
+baseTemplate:
+  enabled: true
+  forceRebuild: "0"
+
+# 每个团队同时运行的沙箱上限（已暂停的不计入）。上游只在 PostgreSQL 的 public.default_limits /
+# public.project_limits 中保存这个值，没有环境变量。非空时由 team-limits hook 在每次安装/升级后
+# 写入两张表（所有团队统一为该值）；留空则不改动，沿用数据库中的值（上游默认 10）。
+# platform 会用 .env 的 TEAM_CONCURRENT_SANDBOXES 覆盖。
+teamLimits:
+  concurrentSandboxes: ""
+
+# 由 platform 注入的 chart 文件哈希，仅用于让 Terraform 检测到模板变更。
+chartHash: ""

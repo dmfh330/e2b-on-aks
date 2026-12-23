@@ -1,0 +1,8 @@
+apiVersion: v2
+name: e2b
+description: E2B（Firecracker 沙箱平台）在 AKS 上的多节点部署
+type: application
+version: 0.3.1
+# 上游 e2b-dev/runtime 发布版本，与 values.yaml 中 E2B 镜像标签和 artifacts.orchestratorVersion 一致。
+appVersion: "v0.32.0"
+kubeVersion: ">=1.30.0-0"

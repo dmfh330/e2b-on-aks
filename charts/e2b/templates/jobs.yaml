@@ -1,0 +1,157 @@
+# 迁移与初始化，以 Helm hook 运行，均可重复执行。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-migrator
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 6
+  template:
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      nodeSelector: { {{ .Values.nodeRole.labelKey }}: {{ .Values.nodeRole.system }} }
+      initContainers:
+        # 上游迁移会 GRANT ... TO postgres（自建 PostgreSQL 的默认超级用户）。
+        # Azure Flexible Server 没有这个角色，这里创建一个不可登录的同名角色作为授权目标。
+        - name: ensure-postgres-role
+          image: {{ .Values.images.postgresClient }}
+          resources: {{- toYaml .Values.jobs.resources | nindent 12 }}
+          command:
+            - sh
+            - -ec
+            - |
+              {{- include "e2b.psqlSslSetup" . | nindent 14 }}
+              exec psql "$POSTGRES_CONNECTION_STRING" -v ON_ERROR_STOP=1 -c \
+                "DO \$do\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'postgres') THEN CREATE ROLE postgres NOLOGIN; END IF; END \$do\$;"
+          env:
+            {{- include "e2b.secretEnv" (list . "POSTGRES_CONNECTION_STRING" "POSTGRES_CONNECTION_STRING") | nindent 12 }}
+      containers:
+        - name: db-migrator
+          image: {{ .Values.images.dbMigrator }}
+          resources: {{- toYaml .Values.jobs.resources | nindent 12 }}
+          env:
+            {{- include "e2b.secretEnv" (list . "POSTGRES_CONNECTION_STRING" "POSTGRES_CONNECTION_STRING") | nindent 12 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: clickhouse-migrator
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      nodeSelector: { {{ .Values.nodeRole.labelKey }}: {{ .Values.nodeRole.system }} }
+      containers:
+        - name: clickhouse-migrator
+          image: {{ .Values.images.clickhouseMigrator }}
+          resources: {{- toYaml .Values.jobs.resources | nindent 12 }}
+          env:
+            {{- include "e2b.secretEnv" (list . "CLICKHOUSE_PASSWORD" "CLICKHOUSE_PASSWORD") | nindent 12 }}
+            - { name: GOOSE_DBSTRING, value: "clickhouse://clickhouse:$(CLICKHOUSE_PASSWORD)@clickhouse:9000/default" }
+---
+# 创建默认团队并写入 Terraform 生成的团队 API key（e2b_<hex>）。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: seed
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "1"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 6
+  template:
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      nodeSelector: { {{ .Values.nodeRole.labelKey }}: {{ .Values.nodeRole.system }} }
+      containers:
+        - name: seed
+          image: {{ .Values.images.seed }}
+          resources: {{- toYaml .Values.jobs.resources | nindent 12 }}
+          env:
+            {{- include "e2b.secretEnv" (list . "POSTGRES_CONNECTION_STRING" "POSTGRES_CONNECTION_STRING") | nindent 12 }}
+            {{- include "e2b.secretEnv" (list . "SEED_TEAM_API_KEY" "TEAM_API_KEY") | nindent 12 }}
+            # 未接入身份提供方；seed 仍需要一个用户主体。
+            - { name: OIDC_ISSUER, value: "http://localhost:4444/" }
+            - { name: OIDC_SUBJECT, value: local-dev-user }
+{{- with .Values.teamLimits.concurrentSandboxes }}
+{{- $concurrent := int . }}
+{{- if lt $concurrent 1 }}{{ fail "teamLimits.concurrentSandboxes 必须是不小于 1 的整数" }}{{ end }}
+---
+# 团队并发沙箱上限。上游没有配置项，只能改 default_limits（没有覆盖行的团队都用它）
+# 和 project_limits（逐团队覆盖行）两张表；api 经 Redis 缓存，5 分钟内生效。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: team-limits
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "1"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 6
+  template:
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      nodeSelector: { {{ $.Values.nodeRole.labelKey }}: {{ $.Values.nodeRole.system }} }
+      containers:
+        - name: team-limits
+          image: {{ $.Values.images.postgresClient }}
+          resources: {{- toYaml $.Values.jobs.resources | nindent 12 }}
+          command:
+            - sh
+            - -ec
+            - |
+              {{- include "e2b.psqlSslSetup" $ | nindent 14 }}
+              exec psql "$POSTGRES_CONNECTION_STRING" -X -v ON_ERROR_STOP=1 --single-transaction \
+                -c "UPDATE public.default_limits SET concurrent_sandboxes = {{ $concurrent }} WHERE concurrent_sandboxes <> {{ $concurrent }}" \
+                -c "UPDATE public.project_limits SET concurrent_sandboxes = {{ $concurrent }} WHERE concurrent_sandboxes <> {{ $concurrent }}"
+          env:
+            {{- include "e2b.secretEnv" (list $ "POSTGRES_CONNECTION_STRING" "POSTGRES_CONNECTION_STRING") | nindent 12 }}
+{{- end }}
+{{- if .Values.baseTemplate.enabled }}
+---
+# 通过 api 构建 base 模板（在 build 节点池的 template-manager 上执行，产物写入 Blob）。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: base-template
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "2"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 3600
+  template:
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      nodeSelector: { {{ .Values.nodeRole.labelKey }}: {{ .Values.nodeRole.system }} }
+      containers:
+        - name: base-template
+          image: {{ .Values.images.nodeE2b }}
+          resources: {{- toYaml .Values.jobs.resources | nindent 12 }}
+          command: ["node", "/app/build-base-template.mjs"]
+          env:
+            - { name: E2B_API_URL, value: "http://api" }
+            - { name: FORCE_REBUILD, value: {{ .Values.baseTemplate.forceRebuild | quote }} }
+            {{- include "e2b.secretEnv" (list . "E2B_API_KEY" "TEAM_API_KEY") | nindent 12 }}
+{{- end }}

@@ -1,0 +1,56 @@
+{{- with .Values.podMetadataBlock.podCidr }}
+# kubelet 托管身份可读写模板和快照，且挂在所有节点上：在节点上丢弃 Pod 发往元数据服务（IMDS）
+# 和 WireServer 的流量。用 mangle 表，避免被 filter 表里其他组件插入的 ACCEPT 规则越过。
+# 删除本 DaemonSet 后规则保留到节点重启。
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: imds-guard
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+    app.kubernetes.io/name: imds-guard
+spec:
+  selector:
+    matchLabels: { app.kubernetes.io/name: imds-guard }
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 1 }
+  template:
+    metadata:
+      labels: {{- include "e2b.labels" $ | nindent 8 }}
+        app.kubernetes.io/name: imds-guard
+    spec:
+      automountServiceAccountToken: false
+      hostNetwork: true
+      hostPID: true
+      priorityClassName: system-node-critical
+      nodeSelector: { kubernetes.io/os: linux }
+      tolerations:
+        - { operator: Exists }
+      containers:
+        - name: imds-guard
+          image: {{ $.Values.images.tools }}
+          securityContext: { privileged: true }
+          env:
+            - { name: POD_CIDR, value: {{ . | quote }} }
+          resources:
+            requests: { cpu: 5m, memory: 16Mi }
+            limits: { memory: 64Mi }
+          command: [/bin/bash, -c]
+          args:
+            - |
+              set -u
+              ipt() { nsenter -t 1 -m -n -- iptables -w -t mangle "$@"; }
+              while :; do
+                ok=1
+                # 168.63.129.16 的 53 端口是 CoreDNS 的上游，只拦 WireServer 使用的端口。
+                for rule in "-d 169.254.169.254/32" "-d 168.63.129.16/32 -p tcp -m multiport --dports 80,32526"; do
+                  ipt -C FORWARD -s "$POD_CIDR" $rule -j DROP 2>/dev/null && continue
+                  if ipt -I FORWARD -s "$POD_CIDR" $rule -j DROP; then echo "imds-guard: added $rule"; else ok=0; fi
+                done
+                if [ "$ok" = 1 ]; then touch /tmp/ready; else rm -f /tmp/ready; fi
+                sleep 60
+              done
+          readinessProbe:
+            exec: { command: [test, -f, /tmp/ready] }
+            periodSeconds: 10
+{{- end }}

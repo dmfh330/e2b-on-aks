@@ -1,0 +1,137 @@
+{{- /*
+沙箱节点：每个节点一个 orchestrator（或 template-manager），以 DaemonSet 运行。
+- hostNetwork：api 通过 Pod 的 status.hostIP:5008 连接，client-proxy 连接 <nodeIP>:5007。
+- 真正的 orchestrator 二进制由 launcher 通过 nsenter 在宿主机命名空间中运行，Firecracker 进程位于宿主机 cgroup /sys/fs/cgroup/e2b。
+- 宿主机命名空间里没有集群 DNS：ClickHouse / Vector 用固定 ClusterIP，Redis / Blob 走 Azure 私有 DNS。
+*/ -}}
+{{- define "e2b.sandboxNode" -}}
+{{- $ := index . 0 -}}
+{{- $name := index . 1 -}}
+{{- $role := index . 2 -}}
+{{- $v := $.Values -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $name }}
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+    app.kubernetes.io/name: {{ $name }}
+spec:
+  selector:
+    matchLabels: { app.kubernetes.io/name: {{ $name }} }
+  updateStrategy:
+    type: {{ $v.sandboxNode.updateStrategy }}
+  template:
+    metadata:
+      labels: {{- include "e2b.labels" $ | nindent 8 }}
+        app.kubernetes.io/name: {{ $name }}
+    spec:
+      hostNetwork: true
+      hostPID: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # launcher 收到 SIGTERM 先结束本节点全部沙箱，再让 orchestrator 退出。
+      terminationGracePeriodSeconds: 180
+      priorityClassName: system-node-critical
+      nodeSelector: { {{ $v.nodeRole.labelKey }}: {{ $role }} }
+      tolerations:
+        - { key: {{ $v.nodeRole.labelKey }}, operator: Equal, value: {{ $role }}, effect: NoSchedule }
+      initContainers:
+        - name: preflight
+          image: {{ $v.images.tools }}
+          securityContext: { privileged: true }
+          env:
+            - { name: PF_MIN_FREE_GIB, value: {{ $v.sandboxNode.minFreeGiB | quote }} }
+          command: ["/bin/sh", "-c", "exec nsenter -t 1 -m -u -i -n -p -- /bin/bash -s < /opt/e2b/scripts/preflight.sh"]
+        - name: host-setup
+          image: {{ $v.images.tools }}
+          securityContext: { privileged: true }
+          env:
+            - { name: HUGEPAGES, value: {{ $v.sandboxNode.hugepages | quote }} }
+            - { name: NBDS_MAX, value: {{ $v.sandboxNode.nbdsMax | quote }} }
+          command: ["/bin/sh", "-c", "exec nsenter -t 1 -m -u -i -n -p -- /bin/bash -s < /opt/e2b/scripts/host-setup.sh"]
+        - name: fetch-artifacts
+          image: {{ $v.images.tools }}
+          env:
+            - { name: HOST_ROOT, value: /host }
+            - { name: BUCKET, value: {{ $v.artifacts.bucket | quote }} }
+            - { name: E2B_ORCHESTRATOR_VERSION, value: {{ $v.artifacts.orchestratorVersion | quote }} }
+            - { name: E2B_ENVD_VERSION, value: {{ $v.artifacts.envdVersion | quote }} }
+            - { name: E2B_KERNEL_VERSION, value: {{ $v.artifacts.kernelVersion | quote }} }
+            - { name: E2B_FIRECRACKER_VERSION, value: {{ $v.artifacts.firecrackerVersion | quote }} }
+            - { name: E2B_BUSYBOX_VERSION, value: {{ $v.artifacts.busyboxVersion | quote }} }
+          volumeMounts:
+            - { name: host-root, mountPath: /host }
+          command: ["/bin/bash", "/opt/e2b/scripts/fetch-artifacts.sh"]
+      containers:
+        - name: orchestrator
+          image: {{ $v.images.tools }}
+          securityContext: { privileged: true }
+          # kubelet 只有在容器申请 hugepages 时才放开 Pod cgroup 的 hugetlb 限额；limits 必须等于 requests。
+          # 不设内存上限：OOM 会连带结束节点上所有沙箱。
+          resources:
+            requests: { hugepages-2Mi: {{ mul $v.sandboxNode.hugepages 2 }}Mi, memory: 2Gi, cpu: 500m }
+            limits: { hugepages-2Mi: {{ mul $v.sandboxNode.hugepages 2 }}Mi }
+          env:
+            - { name: ORCHESTRATOR_SERVICES, value: {{ $name | quote }} }
+            - name: NODE_ID
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+            - name: NODE_IP
+              valueFrom: { fieldRef: { fieldPath: status.hostIP } }
+            - { name: ENVIRONMENT, value: {{ $v.environment | quote }} }
+            - { name: PROVIDER, value: azure }
+            - { name: GRPC_PORT, value: "5008" }
+            - { name: PROXY_PORT, value: "5007" }
+            {{- include "e2b.redisEnv" $ | nindent 12 }}
+            {{- include "e2b.clickhouseEnv" (list $ $v.fixedClusterIPs.clickhouse) | nindent 12 }}
+            {{- include "e2b.otelEnv" (list $ $v.fixedClusterIPs.otelCollector) | nindent 12 }}
+            - { name: LOGS_COLLECTOR_ADDRESS, value: "http://{{ $v.fixedClusterIPs.vector }}:20006" }
+            # 多节点共享：任何节点构建/暂停产生的文件都写入 Blob，其他节点可直接拉取恢复。
+            - { name: TEMPLATE_STORAGE_URL, value: "azblob://{{ $v.storage.templatesContainer }}" }
+            - { name: BUILD_CACHE_STORAGE_URL, value: "azblob://{{ $v.storage.buildCacheContainer }}" }
+            - { name: AZURE_STORAGE_ACCOUNT_NAME, value: {{ required "storage.accountName 必填" $v.storage.accountName | quote }} }
+            # DefaultAzureCredential → IMDS（节点 kubelet 身份）。
+            - { name: AZURE_CLIENT_ID, value: {{ required "kubeletClientId 必填" $v.kubeletClientId | quote }} }
+            - { name: PAUSE_ADMISSION_DISK_HEADROOM_MIB, value: "1024" }
+            - { name: CREATE_MEMORY_REFUSAL, value: "true" }
+            - { name: CREATE_HUGEPAGE_ADMISSION, value: "true" }
+            {{- with $.Values.sandboxNode.maxSandboxesPerNode }}
+            - { name: MAX_SANDBOXES_PER_NODE, value: {{ . | quote }} }
+            {{- end }}
+            {{- with $.Values.sandboxNode.maxStartingInstancesPerNode }}
+            - { name: MAX_STARTING_INSTANCES_PER_NODE, value: {{ . | quote }} }
+            {{- end }}
+            {{- with $.Values.sandboxNode.networkReusedSlotsPoolSize }}
+            - { name: NETWORK_REUSED_SLOTS_POOL_SIZE, value: {{ . | quote }} }
+            {{- end }}
+            - { name: FIRECRACKER_VERSIONS_DIR, value: /fc-versions }
+            - { name: HOST_KERNELS_DIR, value: /fc-kernels }
+            - { name: HOST_BUSYBOX_DIR, value: /fc-busybox }
+            - { name: BUSYBOX_VERSION, value: {{ $v.artifacts.busyboxVersion | quote }} }
+            - { name: HOST_ENVD_PATH, value: /fc-envd/envd }
+            - { name: ORCHESTRATOR_BASE_PATH, value: /orchestrator }
+            - { name: SANDBOX_DIR, value: /fc-vm }
+            - { name: NBD_POOL_SIZE, value: {{ $v.sandboxNode.nbdPoolSize | quote }} }
+            - { name: NETWORK_VERSION, value: "1" }
+            {{- include "e2b.versionEnv" $ | nindent 12 }}
+            - { name: OL_CGROUP_ROOT, value: /host-cgroup/e2b }
+          volumeMounts:
+            - { name: host-cgroup, mountPath: /host-cgroup }
+          command: ["/bin/bash", "/opt/e2b/scripts/orchestrator-launch.sh"]
+          startupProbe:
+            httpGet: { host: 127.0.0.1, port: 5008, path: /health }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { host: 127.0.0.1, port: 5008, path: /health }
+            periodSeconds: 10
+            timeoutSeconds: 3
+      volumes:
+        - name: host-root
+          hostPath: { path: /, type: Directory }
+        - name: host-cgroup
+          hostPath: { path: /sys/fs/cgroup, type: Directory }
+{{- end -}}
+
+{{ include "e2b.sandboxNode" (list . "orchestrator" .Values.nodeRole.orchestrator) }}
+---
+{{ include "e2b.sandboxNode" (list . "template-manager" .Values.nodeRole.builder) }}

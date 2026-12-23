@@ -1,0 +1,13 @@
+{{- $domain := include "e2b.domain" . -}}
+{{- $scheme := ternary "https" "http" (eq (include "e2b.tlsEnabled" .) "true") -}}
+E2B 已部署到命名空间 {{ .Release.Namespace }}。
+
+  export E2B_API_URL={{ $scheme }}://api.{{ $domain }}
+{{- if not .Values.domain }}
+  export E2B_SANDBOX_URL=http://{{ .Values.ingressIP }}
+{{- else }}
+  export E2B_DOMAIN={{ $domain }}
+{{- end }}
+  export E2B_API_KEY=$(kubectl -n {{ .Release.Namespace }} get secret {{ .Values.existingSecret }} -o jsonpath='{.data.TEAM_API_KEY}' | base64 -d)
+
+查看沙箱节点：kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/name=orchestrator -o wide

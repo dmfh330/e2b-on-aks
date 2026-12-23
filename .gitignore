@@ -1,0 +1,31 @@
+# Terraform：state 和计划文件含数据库密码、访问密钥等，禁止提交。
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+terraform/backend.hcl
+# 部署配置全部在 .env，不再使用 tfvars；deploy.sh 发现 tfvars 会报错。
+*.tfvars
+*.tfvars.json
+
+# 本地配置与密钥
+.env
+.env.*
+!.env.example
+!dashboard/.env.example
+*.pem
+*.key
+
+# 二进制包和原始资料
+*.rpm
+*.pdf
+
+.venv/
+__pycache__/
+
+# 文档站
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/

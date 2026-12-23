@@ -1,0 +1,108 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+    app.kubernetes.io/name: api
+spec:
+  replicas: {{ .Values.api.replicas }}
+  selector:
+    matchLabels: { app.kubernetes.io/name: api }
+  template:
+    metadata:
+      labels: {{- include "e2b.labels" . | nindent 8 }}
+        app.kubernetes.io/name: api
+    spec:
+      serviceAccountName: api
+      nodeSelector: { {{ .Values.nodeRole.labelKey }}: {{ .Values.nodeRole.system }} }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/name: api }
+      containers:
+        - name: api
+          image: {{ .Values.images.api }}
+          args: ["--port", "3000"]
+          ports:
+            - { name: http, containerPort: 3000 }
+            - { name: grpc-internal, containerPort: 5009 }
+          env:
+            - name: NODE_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - { name: ENVIRONMENT, value: {{ .Values.environment | quote }} }
+            - { name: DOMAIN_NAME, value: {{ include "e2b.domain" . | quote }} }
+            - { name: SERVICE_DISCOVERY_PROVIDER, value: kubernetes }
+            - { name: K8S_NAMESPACE, value: {{ .Release.Namespace | quote }} }
+            - { name: K8S_ORCHESTRATOR_POD_LABEL_SELECTOR, value: "app.kubernetes.io/name=orchestrator" }
+            - { name: K8S_TEMPLATE_MANAGER_POD_LABEL_SELECTOR, value: "app.kubernetes.io/name=template-manager" }
+            {{- include "e2b.secretEnv" (list . "ADMIN_TOKEN" "ADMIN_TOKEN") | nindent 12 }}
+            {{- include "e2b.secretEnv" (list . "SANDBOX_ACCESS_TOKEN_HASH_SEED" "SANDBOX_ACCESS_TOKEN_HASH_SEED") | nindent 12 }}
+            {{- include "e2b.secretEnv" (list . "POSTGRES_CONNECTION_STRING" "POSTGRES_CONNECTION_STRING") | nindent 12 }}
+            {{- include "e2b.redisEnv" . | nindent 12 }}
+            {{- include "e2b.clickhouseEnv" (list . "clickhouse") | nindent 12 }}
+            {{- include "e2b.otelEnv" (list . "otel-collector") | nindent 12 }}
+            - { name: LOGS_READ_CONFIG, value: "true" }
+            - { name: PAUSE_REFUSAL_RESTORE, value: "true" }
+            - { name: LOGS_COLLECTOR_ADDRESS, value: "http://vector:20006" }
+            - { name: API_INTERNAL_GRPC_PORT, value: "5009" }
+            - { name: API_EDGE_GRPC_PORT, value: "5109" }
+            - { name: VOLUME_TOKEN_ENABLED, value: "false" }
+            - { name: AUTH_PROVIDER_CONFIG, value: '{"jwt":[]}' }
+            {{- include "e2b.versionEnv" . | nindent 12 }}
+          readinessProbe:
+            httpGet: { port: 3000, path: /health }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          startupProbe:
+            httpGet: { port: 3000, path: /health }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 30
+          resources: {{- toYaml .Values.api.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  labels: {{- include "e2b.labels" . | nindent 4 }}
+spec:
+  selector: { app.kubernetes.io/name: api }
+  ports:
+    - { name: http, port: 80, targetPort: 3000 }
+    - { name: grpc-internal, port: 5009, targetPort: 5009, appProtocol: grpc }
+{{- if gt (int .Values.api.replicas) 1 }}
+---
+# 单副本时 minAvailable=1 会阻塞节点排空（升级、缩容），因此只在多副本时创建。
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: api }
+{{- end }}
+{{- with .Values.api.internalLoadBalancer }}
+{{- if .ip }}
+---
+# 内部负载均衡器：Dashboard 经 VNet 调用 API，管理员令牌不走公网。
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-internal
+  labels: {{- include "e2b.labels" $ | nindent 4 }}
+  annotations:
+    service.beta.kubernetes.io/azure-load-balancer-internal: "true"
+    service.beta.kubernetes.io/azure-load-balancer-ipv4: {{ .ip | quote }}
+    {{- if .subnet }}
+    service.beta.kubernetes.io/azure-load-balancer-internal-subnet: {{ .subnet | quote }}
+    {{- end }}
+spec:
+  type: LoadBalancer
+  selector: { app.kubernetes.io/name: api }
+  ports:
+    - { name: http, port: 80, targetPort: 3000 }
+{{- end }}
+{{- end }}

@@ -27,7 +27,26 @@
 
 ## Azure 用量成本估算
 
-**预算结论：** 本项目最低完整配置（四台 VM、按需 Dashboard、全私网访问）约 **$818/月**。若只在每月 30 小时的构建窗口运行 build（自动回收已上线），约 **$644/月**。全私网的两个私有终结点和一个 DNS 区域每月 $15.10，换来公司策略关闭存储、数据库公网时不受影响。官方十台全部运行整月约 **$1,786/月**；若七台动态节点只运行半月，约 **$1,201/月**。主要差异来自节点小时，不能据此推断同等业务量下的节省比例。
+### Chart 0.4.0 可选功能
+
+- 默认节点数量不变。[Entra](advanced.md) 使用联合身份，组分配和条件访问需核对许可证。构建控制复用回收器。按快照价格，每多运行一台 D4ds_v6 一小时，计算费用增加约 $0.249。即使未提交模板，申请窗口也可能产生费用。界面按采样节点小时估算，跳过采样中断时段。
+- 可选 `ops-monitor` 每五分钟执行，运行时请求 10m CPU、32 MiB 内存。接收端、出站流量和日志需计入预算，无需专用 VM。无需业务通知时可只使用现有 Azure 资源告警。
+- [三区示例](../../examples/multi-zone.env.example)比体验配置增加两台 D4as_v6 系统节点、一台 D4s_v6 沙箱节点、三块系统盘和 Standard 控制面。按 730 小时估算，每月额外约 **$539.94**，另计高可用 Redis、ZRS 和浮动用量。与下方生产示例分别估算。默认仍保留两个沙箱节点的最低配置。
+
+**默认配置预算：$795.28/月**，包括四台 VM、NAT、按需 Dashboard、两个私有终结点（Redis、运行时 Blob）和两个私有 DNS 区。未计用户自备的 PostgreSQL、网络用量和下列浮动费用。各场景沿用相同区域的价格快照。
+
+| 配置 | 私有终结点 / DNS 区 | USD/月 | 估算脚本参数 |
+|---|---|---:|---|
+| `.env.example` | 2 / 2 | 795.28 | 无 |
+| 启用 `STATE_PE_*`（state 和 SDK 上传终结点） | 4 / 2 | 809.88 | `--state-pe` |
+| 默认配置仅加 `POSTGRES_SERVER_ID` | 3 / 3 | 803.08 | `--postgres-pe` |
+| 两项都开：数据服务私网访问 | 5 / 3 | 817.68 | `--private-access` |
+| 数据服务私网访问、构建池运行 30h | 5 / 3 | 643.38 | `--private-access --build-hours 30` |
+| 同样构建 30h，LB 出站并移除 NAT | 5 / 3 | 610.53 | `--private-access --build-hours 30 --lb-egress` |
+
+后面的逐项对比采用**五个终结点**的口径，比默认配置每月多 $22.40。部署机已有 DNS 区不计入。数据服务使用私网时，SDK 和 Dashboard 入口仍可对公网提供服务。两组选项覆盖的数据路径不同，限制访问前请先确认 DNS 和路由。官方样本十台全部运行整月约 $1,786；若七台动态节点只运行半月，约 $1,201。区域、节点小时和负载不同，不能据此推断同等业务量下的节省比例。
+
+[生产参考示例](../../examples/production.env.example)增加一台 system 节点（每月计算约 $132.86、系统盘 $17.92）和 Standard 控制面（约 $73）。在默认预算上至少增加 $223.78，**另计**高可用 Redis、ZRS、告警、数据库和用量。按实测需求调整容量。Dashboard 图表和伸缩恢复逻辑的变更没有新增常驻服务。
 
 **已落地范围（2026-12-18）：** 正式 `orch` 池已轮换为 2–3 台 D4s_v6，Dashboard 已验证空闲缩零和 HTTP 唤醒。按现有 ClickHouse HDD、四台 VM 整月和 Dashboard 活跃 30 小时估算，$882.48 → **$802.52/月**，预计每月少 $79.96。2026-12-19 起构建池自动回收、全私网访问均已上线，AKS 已改用 LB 出站并移除 NAT：按现有 HDD、整月运行 build 约 **$783.96/月**，build 每月只运行 30 小时约 **$609.66/月**。见[出口迁移记录](reports/multinode-eastus2.md#移除-nat-改用-lb-出站eastus22026-12-19)。2026-12-20 Dashboard 从 0.5 vCPU / 1 GiB 降到 0.25 vCPU / 0.5 GiB，按需 30 小时每月再少 $0.81，见[规格评估](dashboard.md#容器规格)；本节以下数字均按新规格计算。
 
@@ -78,14 +97,14 @@
 
 ```bash
 python3 scripts/estimate-azure-cost.py
-python3 scripts/estimate-azure-cost.py --existing-pvc
-python3 scripts/estimate-azure-cost.py --existing-pvc --no-private-access
-python3 scripts/estimate-azure-cost.py --d4ds-orch --keep-warm --existing-pvc --no-private-access
-python3 scripts/estimate-azure-cost.py --build-hours 30 --nap-hours 365
-python3 scripts/estimate-azure-cost.py --build-hours 30 --d4s-orch
-python3 scripts/estimate-azure-cost.py --build-hours 30 --d4s-orch --lb-egress --egress-migration
-python3 scripts/estimate-azure-cost.py --build-hours 30 --d4s-orch --lb-egress
-python3 scripts/estimate-azure-cost.py --build-hours 30 --d4s
+python3 scripts/estimate-azure-cost.py --private-access --existing-pvc
+python3 scripts/estimate-azure-cost.py --existing-pvc --legacy-state-only
+python3 scripts/estimate-azure-cost.py --d4ds-orch --keep-warm --existing-pvc --legacy-state-only
+python3 scripts/estimate-azure-cost.py --private-access --build-hours 30 --nap-hours 365
+python3 scripts/estimate-azure-cost.py --private-access --build-hours 30 --d4s-orch
+python3 scripts/estimate-azure-cost.py --private-access --build-hours 30 --d4s-orch --lb-egress --egress-migration
+python3 scripts/estimate-azure-cost.py --private-access --build-hours 30 --d4s-orch --lb-egress
+python3 scripts/estimate-azure-cost.py --private-access --build-hours 30 --d4s
 python3 scripts/estimate-azure-cost.py --blob-gb 200 --nat-gb 100 --lb-gb 100 --private-gb 100
 ```
 

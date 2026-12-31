@@ -1,0 +1,33 @@
+name: Bug report
+description: Report a reproducible deployment or runtime problem
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: Keep public reports free of credentials, identifiers, private addresses and raw state. Report security issues privately through the Security tab.
+  - type: input
+    id: version
+    attributes:
+      label: Release tag or commit
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include region, AKS version, VM sizes and counts, Terraform, Helm, E2B and SDK versions where relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps and expected result
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Actual result and sanitized error message
+      description: Include the failing stage and exit code. Do not attach your .env, Terraform state or plans.
+    validations:
+      required: true

@@ -1,22 +1,25 @@
 "use client";
 
-import { useRouter } from "next/navigation";
-import { useEffect, useSyncExternalStore } from "react";
-import { getToken } from "@/lib/client/token";
+import { createContext, useContext, useEffect } from "react";
+import type { Access } from "@/lib/access";
+import { useApi } from "@/lib/client/api";
+import { clearToken } from "@/lib/client/token";
+import { QueryState } from "@/components/query-state";
 
-const subscribe = (cb: () => void) => {
-  window.addEventListener("storage", cb);
-  return () => window.removeEventListener("storage", cb);
-};
+const Session = createContext<Access | null>(null);
 
-// Page-level guard: redirects to the login page when there is no token. Real auth happens server-side on /api/* (src/proxy.ts).
+export function useAccess() {
+  const value = useContext(Session);
+  if (!value) throw new Error("Missing Dashboard session");
+  return value;
+}
+
+// The server also checks every request. The UI only uses this snapshot to decide which actions to show.
 export function AuthGate({ children }: { children: React.ReactNode }) {
-  const router = useRouter();
-  const token = useSyncExternalStore(subscribe, getToken, () => undefined);
-
+  const { data, error, isLoading } = useApi<Access>("/api/session?details=1", { refreshInterval: 60_000 });
   useEffect(() => {
-    if (token === null) router.replace("/login");
-  }, [token, router]);
-
-  return token ? children : null;
+    if (data?.mode === "entra") clearToken();
+  }, [data?.mode]);
+  if (!data) return <QueryState loading={isLoading} error={error}>{null}</QueryState>;
+  return <Session.Provider value={data}>{children}</Session.Provider>;
 }

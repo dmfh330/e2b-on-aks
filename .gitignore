@@ -19,6 +19,9 @@ terraform/backend.hcl
 *.key
 
 # 二进制包和原始资料
+/references/
+/dist/
+*.verification.json
 *.rpm
 *.pdf
 

@@ -14,6 +14,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ConfirmDialog, type ConfirmSpec } from "@/components/confirm-dialog";
+import { useAccess } from "@/components/auth-gate";
 import { PageHeader } from "@/components/page-header";
 import { QueryState } from "@/components/query-state";
 import { miningRowHighlight, SandboxMiningBadge } from "@/components/sandbox-mining-assessment";
@@ -130,6 +131,7 @@ export default function SandboxesPage() {
 }
 
 function SandboxActions({ sandbox, onDone }: { sandbox: Sandbox; onDone: () => void }) {
+  const { role } = useAccess();
   const [confirm, setConfirm] = useState<ConfirmSpec | null>(null);
   const id = encodeURIComponent(sandbox.sandboxID);
 
@@ -145,7 +147,7 @@ function SandboxActions({ sandbox, onDone }: { sandbox: Sandbox; onDone: () => v
             Metrics and logs
           </DropdownMenuItem>
           <DropdownMenuItem
-            disabled={sandbox.state !== "running"}
+            disabled={role === "Viewer" || sandbox.state !== "running"}
             onClick={() =>
               setConfirm({
                 title: "Pause sandbox?",
@@ -161,6 +163,7 @@ function SandboxActions({ sandbox, onDone }: { sandbox: Sandbox; onDone: () => v
           </DropdownMenuItem>
           <DropdownMenuItem
             variant="destructive"
+            disabled={role !== "Administrator"}
             onClick={() =>
               setConfirm({
                 title: "Kill sandbox?",

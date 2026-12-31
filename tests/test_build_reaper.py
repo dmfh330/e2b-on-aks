@@ -64,6 +64,28 @@ class ChartTest(unittest.TestCase):
         p = self.render()
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertNotIn('build-pool-reaper', p.stdout)
+        self.assertNotIn('build-window-controller', p.stdout)
+        self.assertNotIn('ops-monitor', p.stdout)
+
+    def test_dashboard_control_is_strictly_opt_in(self):
+        enable = ['--set', 'buildReaper.dashboardControl=true']
+        self.assertNotEqual(self.render(*enable).returncode, 0)
+        self.assertNotEqual(self.render(*REAPER, *enable, '--set', 'buildReaper.agentPool=orch').returncode, 0)
+        p = self.render(*REAPER, *enable)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('namespace: e2b-build-control', p.stdout)
+        self.assertIn('/app/build-window.py', p.stdout)
+        self.assertIn('resourceNames: [build-request]', p.stdout)
+        self.assertIn('resourceNames: [build-report]', p.stdout)
+
+    def test_monitor_references_a_secret_and_has_limited_permissions(self):
+        p = self.render('--set', 'opsAlerts.enabled=true')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('secretKeyRef: { name: e2b-ops-alerts, key: WEBHOOK_URL }', p.stdout)
+        self.assertIn('resourceNames: [e2b-ops-state]', p.stdout)
+        self.assertIn('name: REPORT_HEARTBEAT, value: "true"', p.stdout)
+        self.assertIn('SELECT(name, free_space, total_space) ON system.disks', p.stdout)
+        self.assertNotIn('ON system.disks', self.render().stdout)
 
     def test_enabled_renders_workload_identity(self):
         p = self.render(*REAPER, '-s', 'templates/build-reaper.yaml')

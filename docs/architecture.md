@@ -50,6 +50,8 @@ When updating a component, first confirm where its code comes from and where it 
 
 ## Components and placement
 
+The [optional operating features](advanced.md) reuse the system pool. A five-minute `ops-monitor` CronJob reads service counters and ClickHouse disk capacity. For build controls, the Dashboard uses its managed identity and the AKS server CA to read and update ConfigMaps in `e2b-build-control`. Only the existing reaper submits Azure node-pool operations. Single-tenant Entra login uses a federated credential on the console identity. The default deployment creates no Entra application or build-control namespace.
+
 | Component | Form | Node pool | Description |
 |---|---|---|---|
 | api | Deployment ×1 (adjustable) | system | REST API (:3000) and internal gRPC (:5009). Discovers sandbox nodes by listing Pods through the Kubernetes API |
@@ -76,6 +78,8 @@ External services:
 | Azure Managed Redis | Balanced_B0 non-HA by default (`REDIS_SKU` and `REDIS_HIGH_AVAILABILITY` in `.env`), NoCluster, TLS :10000 | Private endpoint (privatelink.redis.azure.net) |
 | Storage Account (LRS by default, `STORAGE_REPLICATION`) | Containers `templates` and `build-cache`, shared keys disabled | Private endpoint (privatelink.blob.core.windows.net) + Entra ID |
 
+For a production deployment, check how replicas are distributed across system nodes. The multi-replica API, client-proxy and Vector configurations prefer separate hosts and emit disruption budgets. See the [operational trade-offs](operations.md#cost-eastus2-approximate-on-demand-prices).
+
 ## How multi-node works
 
 The upstream `embed/kubernetes` packs all components into a single StatefulSet, which can only run on one node. This solution splits it apart and relies on three capabilities that upstream already supports:
@@ -94,7 +98,7 @@ Firecracker needs KVM and host-level resources, which makes sandbox nodes rather
 - **hostNetwork + privileged + hostPID**: the orchestrator needs to create TAP devices, iptables rules, network namespaces, and NBD devices.
 - **Host processes**: the launcher in the tools image uses `nsenter -t 1` to run the upstream-released orchestrator binary in all of the host's namespaces. The binary, envd, kernel, and firecracker are downloaded from the upstream public bucket by the `fetch-artifacts` init container and verified by sha256.
 - **hugepages**: each node reserves `SANDBOX_HUGEPAGES` 2 MiB pages (3072 by default, i.e. 6 GiB, about 12 sandboxes of 512 MiB), and the orchestrator Pod requests the same amount of `hugepages-2Mi`. The kubelet lifts the cgroup hugetlb limit only when a Pod requests hugepages.
-- **DNS**: the orchestrator runs in the host mount namespace and sees the node's own `/etc/resolv.conf` (Azure DNS), which cannot resolve `*.svc.cluster.local`. The Services for ClickHouse, Vector, and otel-collector therefore use fixed ClusterIPs (`10.96.0.201`, `10.96.0.200`, `10.96.0.202`), while Redis and Blob are resolved through private DNS zones linked to the VNet.
+- **DNS**: the orchestrator runs in the host mount namespace and sees the node's own `/etc/resolv.conf` (Azure DNS), which cannot resolve `*.svc.cluster.local`. The platform derives fixed ClusterIPs for Vector, ClickHouse and the OTel Collector at offsets 200, 201 and 202 in the **deployed** AKS Service CIDR. With the defaults these are `10.96.0.200`–`10.96.0.202`. Redis and Blob use private DNS zones linked to the VNet.
 - **Graceful termination**: the DaemonSet termination grace period is 180 seconds. On SIGTERM, the launcher first ends all sandbox cgroups on the node and then lets the orchestrator exit, to avoid leaving orphan microVMs behind.
 - **Upgrade strategy**: `OnDelete`. `helm upgrade` does not automatically restart the orchestrator, because a restart ends all sandboxes on the node; operators delete the Pods node by node (see operations.md).
 - **Separate node pool for template-manager**: it and the orchestrator both listen on `5008` (hostNetwork), so they cannot coexist on the same node.
@@ -158,7 +162,7 @@ flowchart LR
     class CUSTOM custom;
 ```
 
-- A service reports telemetry whenever `OTEL_COLLECTOR_GRPC_ENDPOINT` is set (`host:port`, without a scheme). The chart's `e2b.otelEnv` injects `otel-collector:4317` into api and client-proxy, and the fixed IP `10.96.0.202:4317` into orchestrator and template-manager, which run in the host network namespace.
+- A service reports telemetry whenever `OTEL_COLLECTOR_GRPC_ENDPOINT` is set (`host:port`, without a scheme). The chart's `e2b.otelEnv` injects `otel-collector:4317` into api and client-proxy, and the collector's fixed IP (default `10.96.0.202:4317`) into orchestrator and template-manager, which run in the host network namespace.
 - The collector configuration (`charts/e2b/files/otel-collector.yaml`) comes from upstream, with addresses and passwords adapted: `filter/external_metrics` passes only `e2b.*` metrics, the ClickHouse exporter sets `create_schema: false`, and the table schema is created by clickhouse-migrator; traces and logs go to `nop`.
 - This solution adds a `metrics/service` pipeline: `filter/service_metrics` passes all metrics other than `e2b.*`, which the `clickhouse/otel` exporter writes to a separate `otel` database (the exporter creates tables automatically, TTL 168 hours) without touching E2B's own tables. The Dashboard queries through the read-only account `dashboard` (`charts/e2b/files/clickhouse-dashboard-user.xml`), and ClickHouse is not exposed to the public internet.
 - Custom metrics are reported as cumulative counters with `sandbox_id`, `execution_id`, `device`, `direction`, and the resource attributes `service.name=sandbox-node-collector` and `host.name`. The Dashboard computes rates from adjacent samples of the same execution, which avoids counting old counter values into a new process after pause and resume. Network byte counts can be used for scoring, but they contain no remote address or protocol and cannot be used to identify mining pools.

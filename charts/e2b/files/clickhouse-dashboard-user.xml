@@ -28,6 +28,9 @@
                 <query>GRANT SELECT ON otel.*</query>
                 <query>GRANT SELECT ON system.parts</query>
                 <query>GRANT SELECT ON system.tables</query>
+                {{- if .Values.opsAlerts.enabled }}
+                <query>GRANT SELECT(name, free_space, total_space) ON system.disks</query>
+                {{- end }}
             </grants>
         </dashboard>
     </users>

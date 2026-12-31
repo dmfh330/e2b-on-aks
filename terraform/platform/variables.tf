@@ -29,6 +29,22 @@ variable "namespace" {
   default = "e2b"
 }
 
+variable "dashboard_build_control" {
+  type    = bool
+  default = false
+}
+
+variable "ops_alert_webhook_url" {
+  type        = string
+  sensitive   = true
+  default     = ""
+  description = "Optional HTTPS receiver for aggregated operational alerts."
+  validation {
+    condition     = var.ops_alert_webhook_url == "" || can(regex("^https://[^[:space:]#]+$", var.ops_alert_webhook_url))
+    error_message = "OPS_ALERT_WEBHOOK_URL must use HTTPS."
+  }
+}
+
 variable "acme_email" {
   description = "Let's Encrypt 账号邮箱（可选，用于到期提醒）。"
   type        = string

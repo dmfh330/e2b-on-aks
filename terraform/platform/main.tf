@@ -22,6 +22,17 @@ locals {
 
   # 控制面组件只放在 system 节点池（标签见 terraform/infra/aks.tf）。
   system_node_selector = { "e2b.dev/role" = "system" }
+
+  # Host processes use these addresses directly. Keep the original offsets on existing clusters.
+  service_cidr = local.infra.service_cidr
+  fixed_cluster_ips = {
+    for name, offset in { vector = 200, clickhouse = 201, otelCollector = 202 } :
+    name => try(var.e2b_values.fixedClusterIPs[name], cidrhost(local.service_cidr, offset))
+  }
+  reserved_service_ips = compact([
+    cidrhost(local.service_cidr, 0), cidrhost(local.service_cidr, 1), cidrhost(local.service_cidr, -1),
+    try(local.infra.dns_service_ip, null),
+  ])
 }
 
 # ---- 密钥 ----
@@ -62,6 +73,27 @@ resource "kubernetes_namespace_v1" "e2b" {
   metadata {
     name = var.namespace
   }
+}
+
+# Only two operational ConfigMaps live here. The Dashboard identity never writes to the E2B namespace.
+resource "kubernetes_namespace_v1" "build_control" {
+  count = var.dashboard_build_control ? 1 : 0
+  metadata {
+    name = "e2b-build-control"
+  }
+}
+
+locals {
+  ops_alerts_enabled = nonsensitive(var.ops_alert_webhook_url != "")
+}
+
+resource "kubernetes_secret_v1" "ops_alerts" {
+  count = local.ops_alerts_enabled ? 1 : 0
+  metadata {
+    name      = "e2b-ops-alerts"
+    namespace = kubernetes_namespace_v1.e2b.metadata[0].name
+  }
+  data = { WEBHOOK_URL = var.ops_alert_webhook_url }
 }
 
 resource "kubernetes_secret_v1" "e2b" {
@@ -159,10 +191,11 @@ resource "helm_release" "e2b" {
 
   values = [
     yamlencode({
-      chartHash      = local.chart_hash
-      domain         = local.domain
-      ingressIP      = local.infra.ingress_ip
-      existingSecret = kubernetes_secret_v1.e2b.metadata[0].name
+      chartHash       = local.chart_hash
+      domain          = local.domain
+      ingressIP       = local.infra.ingress_ip
+      existingSecret  = kubernetes_secret_v1.e2b.metadata[0].name
+      fixedClusterIPs = local.fixed_cluster_ips
       # 轮换密钥只改 Secret 内容。校验值让 helm 随之升级，执行 seed、egress-audit-db 等 hook；
       # ClickHouse 带新密码重启后，post-upgrade 的迁移 Job 才能登录。
       secretsChecksum           = nonsensitive(sha1(jsonencode(kubernetes_secret_v1.e2b.data)))
@@ -234,7 +267,35 @@ resource "helm_release" "e2b" {
       }
     }),
     yamlencode(var.e2b_values),
+    # These features depend on Terraform-managed permissions and secrets.
+    yamlencode({
+      buildReaper = {
+        dashboardControl = var.dashboard_build_control
+        location         = try(local.infra.location, "")
+        minCount         = try(local.infra.build_reaper.min_count, 1)
+        maxCount         = try(local.infra.build_reaper.max_count, 1)
+      }
+      opsAlerts = { enabled = local.ops_alerts_enabled }
+    }),
   ]
 
-  depends_on = [helm_release.envoy_gateway, helm_release.cert_manager]
+  depends_on = [helm_release.envoy_gateway, helm_release.cert_manager, kubernetes_namespace_v1.build_control, kubernetes_secret_v1.ops_alerts]
+
+  lifecycle {
+    precondition {
+      condition = !var.dashboard_build_control || (
+        try(local.infra.build_reaper.client_id, "") != "" && can(local.infra.build_reaper.max_count)
+      )
+      error_message = "First apply infra with BUILD_POOL_AUTO_STOP_MINUTES >= 15."
+    }
+    precondition {
+      condition = length(distinct(values(local.fixed_cluster_ips))) == 3 && alltrue([
+        for ip in values(local.fixed_cluster_ips) : try(
+          cidrhost("${ip}/${split("/", local.service_cidr)[1]}", 0) == cidrhost(local.service_cidr, 0) &&
+          !contains(local.reserved_service_ips, ip), false
+        )
+      ])
+      error_message = "Use three distinct fixedClusterIPs in the AKS service CIDR, excluding network, broadcast, Kubernetes and DNS addresses."
+    }
+  }
 }

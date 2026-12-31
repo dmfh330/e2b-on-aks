@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["e2b==2.68.0"]
+# dependencies = ["e2b==2.68.1"]
 # ///
 """构建私有沙箱模板，用本部署的出站阻断记录验收 Dashboard 扫描提示。"""
 

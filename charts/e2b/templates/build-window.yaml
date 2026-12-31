@@ -1,0 +1,42 @@
+{{- if .Values.buildReaper.dashboardControl }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: build-window-controller
+data:
+  build-window.py: |
+{{ .Files.Get "files/build-window.py" | indent 4 }}
+{{- range $name := list "build-request" "build-report" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: e2b-build-control
+# The runtime owns data, including during Helm upgrades.
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: build-window-controller
+  namespace: e2b-build-control
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [build-request]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [build-report]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: build-window-controller
+  namespace: e2b-build-control
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: build-window-controller }
+subjects:
+  - { kind: ServiceAccount, name: build-pool-reaper, namespace: {{ .Release.Namespace }} }
+{{- end }}

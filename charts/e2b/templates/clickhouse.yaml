@@ -7,7 +7,7 @@ data:
   config.xml: |
 {{ .Files.Get "files/clickhouse-config.xml" | indent 4 }}
   dashboard-user.xml: |
-{{ .Files.Get "files/clickhouse-dashboard-user.xml" | indent 4 }}
+{{ tpl (.Files.Get "files/clickhouse-dashboard-user.xml") . | indent 4 }}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -25,7 +25,7 @@ spec:
       labels: {{- include "e2b.labels" . | nindent 8 }}
         app.kubernetes.io/name: clickhouse
       annotations:
-        checksum/config: {{ print (.Files.Get "files/clickhouse-config.xml") (.Files.Get "files/clickhouse-dashboard-user.xml") | sha256sum }}
+        checksum/config: {{ print (.Files.Get "files/clickhouse-config.xml") (tpl (.Files.Get "files/clickhouse-dashboard-user.xml") .) | sha256sum }}
         checksum/secrets: {{ .Values.clickhouseSecretsChecksum | quote }}
     spec:
       nodeSelector: { {{ .Values.nodeRole.labelKey }}: {{ .Values.nodeRole.system }} }

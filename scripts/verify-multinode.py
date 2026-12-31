@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["e2b==2.68.0", "requests==2.34.2"]
+# dependencies = ["e2b==2.68.1", "requests==2.34.2"]
 # ///
 """多节点验收：沙箱分布在 >=2 个 orchestrator 节点，命令/文件/端口/暂停恢复全部可用。
 
@@ -27,6 +27,9 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
+from importlib.metadata import version
+from math import ceil
 from pathlib import Path
 from uuid import uuid4
 
@@ -111,10 +114,15 @@ def placement():
     return result
 
 
-def exercise(i, template, timeout):
+def exercise(i, template, timeout, sample=None):
+    started = time.monotonic()
     sbx = Sandbox.create(template=template, timeout=timeout, metadata={"verify": "multinode", "i": str(i)})
     try:
+        if sample is not None:
+            sample['create'] = time.monotonic() - started
         check_sandbox(sbx, i)
+        if sample is not None:
+            sample['verified'] = time.monotonic() - started
     except BaseException:
         sbx.kill()
         raise
@@ -155,6 +163,7 @@ def exercise_disk(sbx, seconds, path):
 def check_resume(sandboxes, index, where, args, sizes):
     sid = sandboxes[index].sandbox_id
     source = where[sid]
+    hops = []
     # 往返使用同一个沙箱：D4s → D4ds → D4s。普通验收只暂停一次。
     for target_size in ([D4DS, D4S] if args.d4s_round_trip else [None]):
         sbx = sandboxes[index]
@@ -167,7 +176,9 @@ def check_resume(sandboxes, index, where, args, sizes):
             digest = exercise_disk(sbx, args.io_seconds, path)
         sbx.files.write(marker_path, marker)
         log(f"暂停 {sid}（位于 {source}）")
+        started = time.monotonic()
         sbx.pause()
+        pause_ms = round((time.monotonic() - started) * 1000, 2)
         if sid in placement():
             raise RuntimeError('暂停后 Firecracker 进程仍在')
 
@@ -184,7 +195,9 @@ def check_resume(sandboxes, index, where, args, sizes):
                 raise RuntimeError('源节点不再 ready 或无可用目标节点')
 
         with temporary_standby(excluded):
+            started = time.monotonic()
             resumed = Sandbox.connect(sid, timeout=args.timeout)
+            connect_ms = round((time.monotonic() - started) * 1000, 2)
             sandboxes[index] = resumed
         target = placement()[sid]
         log(f"恢复 {sid}：{source} → {target}")
@@ -197,7 +210,9 @@ def check_resume(sandboxes, index, where, args, sizes):
                 raise RuntimeError('跨机型恢复后文件 SHA-256 不匹配')
             resumed.commands.run(f'rm -- {path}')
             log(f"已在 {sizes[target]} 上核对文件 SHA-256")
+        hops.append({'pauseMs': pause_ms, 'connectMs': connect_ms, 'crossNode': source != target})
         source = target
+    return hops
 
 
 def check_scale_up(sandboxes, args, baseline, started):
@@ -229,6 +244,54 @@ def check_scale_up(sandboxes, args, baseline, started):
     return node
 
 
+def percentiles(seconds):
+    """Nearest-rank percentiles. Small runs describe their own samples only."""
+    values = sorted(seconds)
+    if not values:
+        return {'samples': 0}
+    return {'samples': len(values), **{f'p{p}Ms': round(1000 * values[ceil(len(values) * p / 100) - 1], 2)
+                                       for p in (50, 95, 99)}}
+
+
+def host_inventory():
+    items = json.loads(kubectl('get', 'nodes', '-l', 'e2b.dev/role=orchestrator', '-o', 'json'))['items']
+    return {n['metadata']['name']: n for n in items}
+
+
+def check_zones(inventory, used, minimum):
+    labels = [inventory[name]['metadata']['labels'] for name in used]
+    zones = {meta.get('topology.kubernetes.io/zone', '') for meta in labels}
+    zones = {z for z in zones if re.search(r'-[123]$', z)}
+    if len(zones) < minimum:
+        raise RuntimeError('Insufficient verified availability zones')
+    return len(zones)
+
+
+def check_idle(inventory, api_nodes, running, drained, minimum, expected=None):
+    """Read-only guard for a controlled rehearsal. Never drain, uncordon or delete anything."""
+    by_name = {n['id']: n for n in api_nodes}
+    if len(inventory) < minimum or (expected is not None and len(inventory) != expected):
+        raise RuntimeError('Unexpected sandbox node count')
+    if set(by_name) != set(inventory) or running:
+        raise RuntimeError('Node discovery mismatch or Firecracker processes still running')
+    for name, node in inventory.items():
+        api = by_name[name]
+        ann = node['metadata'].get('annotations') or {}
+        if node['metadata'].get('deletionTimestamp') or ann.get('e2b.dev/autoscaler-state'):
+            raise RuntimeError('Scaling or deletion in progress')
+        if ann.get('cluster-autoscaler.kubernetes.io/scale-down-disabled') != 'true':
+            raise RuntimeError('Missing scale-down protection')
+        if not any(c.get('type') == 'Ready' and c.get('status') == 'True' for c in node['status']['conditions']):
+            raise RuntimeError('Kubernetes node is not ready')
+        if drained:
+            if api.get('status') not in ('standby', 'draining') or api.get('statusOwner') == 'orch-autoscaler':
+                raise RuntimeError('Stop intake and drain each node before maintenance')
+        elif api.get('status') != 'ready' or node['spec'].get('unschedulable'):
+            raise RuntimeError('Expected ready, schedulable nodes')
+        if any(api.get(key) != 0 for key in ('sandboxCount', 'sandboxStartingCount', 'outstandingWork')):
+            raise RuntimeError('Unfinished work or a missing node counter')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--count", type=int, default=8)
@@ -241,6 +304,11 @@ def main():
     pause.add_argument("--force-cross-node", action="store_true", help="仅限维护窗口：恢复前将源节点临时设为 standby，要求跨节点恢复")
     pause.add_argument("--d4s-round-trip", action="store_true", help="仅限隔离维护窗口：验证 D4s_v6 → D4ds_v6 → D4s_v6，恢复时暂时停调度其他机型")
     pause.add_argument("--expect-scale-up", action="store_true", help="仅限空闲集群：保持负载，等待扩出 1 台付费节点并验证接单，使用默认配置时配合 --count 14")
+    pause.add_argument('--check-idle', action='store_true', help='Read-only: require ready, idle, protected hosts')
+    pause.add_argument('--check-drained', action='store_true', help='Read-only: require manually drained, empty hosts')
+    ap.add_argument('--expect-nodes', type=int, help='Exact host count for a read-only check')
+    ap.add_argument('--min-zones', type=int, default=0, choices=range(4), help='Minimum observed AKS zones')
+    ap.add_argument('--report-json', type=Path, help='Write an aggregate verification report to a NEW file')
     ap.add_argument("--io-seconds", type=int, default=120, help="双向恢复时每种机型持续读写秒数（1–300）")
     ap.add_argument("--keep", action="store_true", help="结束后不销毁沙箱")
     args = ap.parse_args()
@@ -251,6 +319,18 @@ def main():
     if args.d4s_round_trip and (not 1 <= args.io_seconds <= 300 or args.timeout < 2 * args.io_seconds + 120):
         ap.error('双向恢复要求 --io-seconds 为 1–300 且 --timeout 至少为 2 × 读写秒数 + 120 秒')
 
+    if args.check_idle or args.check_drained:
+        if args.keep or args.report_json:
+            ap.error('Read-only mode does not accept --keep or --report-json')
+        inventory = host_inventory()
+        check_idle(inventory, nodes(), placement(), args.check_drained, args.min_nodes, args.expect_nodes)
+        zones = check_zones(inventory, inventory, args.min_zones)
+        log(f'Checked {len(inventory)} protected and idle orchestrators, verified zones: {zones}')
+        return 0
+    if args.expect_nodes is not None:
+        ap.error('--expect-nodes requires --check-idle or --check-drained')
+    if args.report_json and (args.report_json.exists() or not args.report_json.parent.is_dir()):
+        ap.error('--report-json requires a new file in an existing directory')
     ready = [n for n in nodes() if n["status"] == "ready"]
     log(f"api 发现 {len(ready)} 个 ready 节点：{[n['id'] for n in ready]}")
     if len(ready) < args.min_nodes:
@@ -270,9 +350,14 @@ def main():
             ap.error('当前有运行中的沙箱，请在隔离维护窗口执行双向恢复')
 
     log(f"并发创建 {args.count} 个沙箱（模板 {args.template}）")
+    samples = [{} for _ in range(args.count)]
+    result = {'timeUtc': datetime.now(timezone.utc).isoformat(), 'requested': args.count,
+              'sdkVersion': version('e2b') if args.report_json else None,
+              'mode': next((key for key in ['expect_scale_up', 'force_cross_node', 'd4s_round_trip', 'skip_pause']
+                            if getattr(args, key)), 'resume'), 'passed': False, 'cleanupFailures': 0}
     t0 = time.monotonic()
     with ThreadPoolExecutor(max_workers=min(args.count, 4) if args.expect_scale_up else args.count) as ex:
-        futs = [ex.submit(exercise, i, args.template, args.timeout) for i in range(args.count)]
+        futs = [ex.submit(exercise, i, args.template, args.timeout, samples[i]) for i in range(args.count)]
         sandboxes = []
         errors = []
         for f in futs:
@@ -280,13 +365,20 @@ def main():
                 sandboxes.append(f.result())
             except Exception as e:  # noqa: BLE001
                 errors.append(e)
-    log(f"创建并验证 {len(sandboxes)} 个，失败 {len(errors)} 个，用时 {time.monotonic() - t0:.1f}s")
+    elapsed = time.monotonic() - t0
+    result.update(verified=len(sandboxes), failed=len(errors), batchSeconds=round(elapsed, 3),
+                  create=percentiles(s['create'] for s in samples if 'create' in s),
+                  createAndCheck=percentiles(s['verified'] for s in samples if 'verified' in s))
+    log(f"创建并验证 {len(sandboxes)} 个，失败 {len(errors)} 个，用时 {elapsed:.1f}s")
     for e in errors:
         log(f"  失败：{e!r}")
 
     try:
         where = placement()
         used = Counter(where[s.sandbox_id] for s in sandboxes)
+        result['placementCounts'] = sorted(used.values())
+        if args.min_zones:
+            result['verifiedZones'] = check_zones(host_inventory(), used, args.min_zones)
         for s in sandboxes:
             log(f"  {s.sandbox_id} → {where[s.sandbox_id]}")
         log(f"各节点沙箱数：{dict(used)}")
@@ -300,20 +392,31 @@ def main():
         if args.expect_scale_up:
             added = check_scale_up(sandboxes, args, baseline, t0)
             used[added] += 1
+            result['scaleOutAndVerifySeconds'] = round(time.monotonic() - t0, 3)
         elif not args.skip_pause:
-            check_resume(sandboxes, candidates[0], where, args, sizes)
-        log(f"通过：沙箱分布在 {len(used)} 个节点上")
-        return 0
+            result['recovery'] = check_resume(sandboxes, candidates[0], where, args, sizes)
+        result['passed'] = True
     except Exception as exc:
+        result['failureType'] = type(exc).__name__
         log(f"验收失败：{exc!r}")
-        return 1
     finally:
+        result['kept'] = args.keep
         if not args.keep:
             for s in sandboxes:
                 try:
                     s.kill()
                 except Exception as e:
+                    result['cleanupFailures'] += 1
+                    result['passed'] = False
                     log(f"kill {s.sandbox_id}: {e!r}")
+        if args.report_json:
+            with args.report_json.open('x', encoding='utf-8') as out:
+                json.dump(result, out, indent=2, allow_nan=False)
+                out.write('\n')
+    if result['passed']:
+        log(f"通过：沙箱分布在 {len(used)} 个节点上")
+        return 0
+    return 1
 
 
 if __name__ == "__main__":

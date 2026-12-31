@@ -25,7 +25,7 @@ class SecretAuthTest(unittest.TestCase):
             az = Path(temp, 'az')
             az.write_text(FAKE_AZ)
             az.chmod(0o755)
-            env = dict(PATH=f'{temp}:{os.environ["PATH"]}', ROOT=str(ROOT), AZURE_SUBSCRIPTION_ID='s',
+            env = dict(PATH=f'{temp}:{os.environ["PATH"]}', ROOT=str(ROOT), AZURE_SUBSCRIPTION_ID='s', E2B_LANG='zh',
                        RESOURCE_GROUP='rg', POSTGRES_SERVER_ID=server_id,
                        FAKE_PG=pg, FAKE_REDIS=redis, FAKE_REDIS_CLUSTER=cluster)
             p = subprocess.run(['bash', '-eu', '-c', '''

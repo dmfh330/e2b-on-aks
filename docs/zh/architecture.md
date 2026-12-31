@@ -50,6 +50,8 @@ flowchart LR
 
 ## 组件与放置
 
+[可选运维功能](advanced.md)复用系统池。`ops-monitor` 每五分钟读取服务计数和 ClickHouse 磁盘容量。构建控制启用后，Dashboard 使用托管身份和 AKS 服务端 CA 读写 `e2b-build-control` 命名空间中的 ConfigMap。Azure 节点池操作由已有回收器提交。单租户 Entra 登录通过控制台身份的联合凭据实现。默认配置不创建 Entra 应用和构建控制命名空间。
+
 | 组件 | 形式 | 节点池 | 说明 |
 |---|---|---|---|
 | api | Deployment ×1（可调） | system | REST API（:3000）与内部 gRPC（:5009）。通过 Kubernetes API 列举 Pod 发现沙箱节点 |
@@ -76,6 +78,8 @@ flowchart LR
 | Azure Managed Redis | 默认 Balanced_B0、非 HA（`.env` 的 `REDIS_SKU`、`REDIS_HIGH_AVAILABILITY`），NoCluster，TLS :10000 | 私有终结点（privatelink.redis.azure.net） |
 | Storage Account（默认 LRS，`STORAGE_REPLICATION`） | 容器 `templates`、`build-cache`，禁用共享密钥 | 私有终结点（privatelink.blob.core.windows.net）+ Entra ID |
 
+生产部署请核对系统节点的副本分布。API、client-proxy 和 Vector 的多副本配置会优先分散到不同主机并生成 PDB。详见[运维取舍](operations.md#成本eastus2按需价格约数)。
+
 ## 多节点是如何实现的
 
 上游 `embed/kubernetes` 把所有组件塞进一个 StatefulSet，只能运行在一台节点上。本方案把它拆开，并利用上游已经支持的三项能力：
@@ -94,7 +98,7 @@ Firecracker 需要 KVM 和宿主机级别的资源，沙箱节点因此比较特
 - **hostNetwork + privileged + hostPID**：orchestrator 需要创建 TAP 设备、iptables 规则、网络命名空间和 NBD 设备。
 - **宿主机进程**：tools 镜像中的 launcher 用 `nsenter -t 1` 在宿主机的所有命名空间中运行上游发布的 orchestrator 二进制。二进制、envd、内核、firecracker 由 `fetch-artifacts` 初始化容器从上游公开 bucket 下载并校验 sha256。
 - **hugepages**：每节点预留 `SANDBOX_HUGEPAGES` 个 2 MiB 页（默认 3072，即 6 GiB，约 12 个 512 MiB 沙箱），orchestrator Pod 申请同等数量的 `hugepages-2Mi`。kubelet 只在 Pod 申请 hugepages 时放开 cgroup 的 hugetlb 限额。
-- **DNS**：orchestrator 在宿主机挂载命名空间里运行，看到的是节点自己的 `/etc/resolv.conf`（Azure DNS），解析不了 `*.svc.cluster.local`。因此 ClickHouse、Vector 和 otel-collector 的 Service 使用固定 ClusterIP（`10.96.0.201`、`10.96.0.200`、`10.96.0.202`），Redis 与 Blob 通过 VNet 链接的私有 DNS 区域解析。
+- **DNS**：orchestrator 在宿主机挂载命名空间里运行，看到的是节点自己的 `/etc/resolv.conf`（Azure DNS），解析不了 `*.svc.cluster.local`。platform 根据**已部署的** AKS Service CIDR 推导 Vector、ClickHouse 和 OTel Collector 的固定 ClusterIP，分别取偏移 200、201、202，默认 `10.96.0.200`–`10.96.0.202`。Redis 与 Blob 通过 VNet 链接的私有 DNS 区域解析。
 - **优雅终止**：DaemonSet 终止宽限期 180 秒。launcher 收到 SIGTERM 时先结束本节点所有沙箱 cgroup，再让 orchestrator 退出，避免残留孤儿微虚机。
 - **升级策略**：`OnDelete`。`helm upgrade` 不会自动重启 orchestrator，因为重启会结束节点上的全部沙箱，由运维逐节点删除 Pod（见 operations.md）。
 - **template-manager 独立节点池**：它与 orchestrator 都监听 `5008`（hostNetwork），不能共存在同一节点。
@@ -158,7 +162,7 @@ flowchart LR
     class CUSTOM custom;
 ```
 
-- 服务只要设置了 `OTEL_COLLECTOR_GRPC_ENDPOINT`（`host:port`，不带协议）就会上报遥测。chart 的 `e2b.otelEnv` 给 api、client-proxy 注入 `otel-collector:4317`，给运行在宿主机网络命名空间的 orchestrator、template-manager 注入固定 IP `10.96.0.202:4317`。
+- 服务只要设置了 `OTEL_COLLECTOR_GRPC_ENDPOINT`（`host:port`，不带协议）就会上报遥测。chart 的 `e2b.otelEnv` 给 api、client-proxy 注入 `otel-collector:4317`，给运行在宿主机网络命名空间的 orchestrator、template-manager 注入采集器的固定 IP（默认 `10.96.0.202:4317`）。
 - collector 配置（`charts/e2b/files/otel-collector.yaml`）取自上游，做了地址和密码的适配：`filter/external_metrics` 只放行 `e2b.*` 指标，ClickHouse exporter 设 `create_schema: false`，表结构由 clickhouse-migrator 创建；traces 和 logs 接到 `nop`。
 - 本方案新增一条 `metrics/service` 管道：`filter/service_metrics` 放行 `e2b.*` 以外的全部指标，由 `clickhouse/otel` exporter 写入独立的 `otel` 库（exporter 自动建表，TTL 168 小时），不改动 E2B 自己的表。Dashboard 通过只读账号 `dashboard`（`charts/e2b/files/clickhouse-dashboard-user.xml`）查询，ClickHouse 不暴露到公网。
 - 自建指标以累计计数上报，带有 `sandbox_id`、`execution_id`、`device`、`direction`，以及资源属性 `service.name=sandbox-node-collector` 和 `host.name`。Dashboard 用同一次运行的相邻样本算速率，避免暂停恢复后把旧计数算进新进程；网络字节数可用于评分，但不包含远端地址或协议，不能据此识别矿池。

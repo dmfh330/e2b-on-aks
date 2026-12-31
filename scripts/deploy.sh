@@ -4,7 +4,7 @@
 # 运行前会检查 .env 的每个变量是否已配置、是否合法，并在线检查订阅、区域、VM 规格与配额等，
 # 任何一项不合格都会列出问题并退出，修改 .env 后重新运行即可。
 # 用法：scripts/deploy.sh [check|check-egress|bootstrap|infra-plan|infra|platform|dashboard|all|output]
-#   默认 all；check 只做检查不部署；output 只读取并打印已部署环境的访问信息（不做检查、不修改任何资源）
+#   默认 all；check 只做检查不部署；output 默认隐藏密钥，可信终端可显式指定 --show-secrets。
 #   轮换密钥：scripts/deploy.sh platform -replace=<资源地址>，见 docs/zh/operations.md「密钥轮换」
 set -euo pipefail
 
@@ -16,45 +16,55 @@ REPLACE=("$@")
 # shellcheck source=lib/env.sh
 . "$ROOT/scripts/lib/env.sh"
 
-log() { printf '\n==> %s\n' "$*"; }
+log() { printf '\n==> %s\n' "$(msg "$@")"; }
 
-case "$STAGE" in check|check-egress|bootstrap|infra-plan|infra|platform|dashboard|all|output) ;; *) echo "用法：$0 [check|check-egress|bootstrap|infra-plan|infra|platform|dashboard|all|output]" >&2; exit 2 ;; esac
+case "$STAGE" in check|check-egress|bootstrap|infra-plan|infra|platform|dashboard|all|output) ;; *) echo "Usage: $0 [check|check-egress|bootstrap|infra-plan|infra|platform|dashboard|all|output [--show-secrets]]" >&2; exit 2 ;; esac
+show_secrets=false
+if [[ $STAGE == output && $# == 1 && $1 == --show-secrets ]]; then
+  show_secrets=true
+  shift
+fi
 for a in "$@"; do
-  [[ $STAGE == platform && $a == -replace=* ]] || { echo "不支持的参数：$a（只有 platform 接受 -replace=<资源地址>）" >&2; exit 2; }
+  [[ $STAGE == platform && $a == -replace=?* ]] || { msg 'Only platform accepts -replace=<address>; only output accepts --show-secrets.' '参数错误。只有 platform 接受 -replace=<资源地址>，只有 output 接受 --show-secrets。' >&2; exit 2; }
 done
 
 # ---- 只读：打印访问信息 ----
 # 部署完成后随时可运行：读取 platform/infra 的 Terraform 输出（API 地址、API key、SDK 环境变量、kubeconfig 命令）。
 show_outputs() {
-  local rg
+  local rg api cluster url mode
   rg="$(backend_value resource_group_name)"
-  log "访问信息"
-  "$TF" -chdir="$ROOT/terraform/platform" output
-  echo
-  echo "SDK 环境变量（可直接 eval \"\$(terraform -chdir=terraform/platform output -raw sdk_env)\"）："
-  "$TF" -chdir="$ROOT/terraform/platform" output -raw sdk_env
-  echo
-  echo
-  echo "获取 kubeconfig："
-  echo "  az aks get-credentials -g $rg -n $("$TF" -chdir="$ROOT/terraform/infra" output -raw cluster_name) && kubelogin convert-kubeconfig -l azurecli"
-
-  local url
-  if url="$("$TF" -chdir="$ROOT/terraform/dashboard" output -raw dashboard_url 2>/dev/null)"; then
+  # 白名单也保护尚未升级、输出还未标记 sensitive 的旧 state。
+  api=$("$TF" -chdir="$ROOT/terraform/platform" output -raw api_url)
+  cluster=$("$TF" -chdir="$ROOT/terraform/infra" output -raw cluster_name)
+  log 'Connection details' '访问信息'
+  echo "API: $api"
+  printf '  az aks get-credentials -g %q -n %q\n  kubelogin convert-kubeconfig -l azurecli\n' "$rg" "$cluster"
+  echo '  eval "$(terraform -chdir=terraform/platform output -raw sdk_env)"'
+  if [[ $show_secrets == true ]]; then
+    msg 'Sensitive output. Do not share this terminal or save its logs.' '以下为敏感输出，请勿分享终端或保存日志。' >&2
+    "$TF" -chdir="$ROOT/terraform/platform" output -raw sdk_env
     echo
-    echo "Dashboard 地址："
-    echo "  $url"
-    echo "Dashboard 登录 token（只复制下一行的 token 本身）："
-    echo "  $("$TF" -chdir="$ROOT/terraform/dashboard" output -raw dashboard_token)"
-  else
-    echo
-    echo "Dashboard 尚未部署（scripts/deploy.sh dashboard）"
   fi
+  if url="$("$TF" -chdir="$ROOT/terraform/dashboard" output -raw dashboard_url 2>/dev/null)"; then
+    echo "Dashboard: $url"
+    mode=$("$TF" -chdir="$ROOT/terraform/dashboard" output -raw dashboard_auth_mode 2>/dev/null || true)
+    if [[ $mode == entra ]]; then
+      msg 'Dashboard: sign in with Microsoft Entra.' 'Dashboard：使用 Microsoft Entra 登录。'
+    elif [[ $show_secrets == true ]]; then
+      msg 'Dashboard token:' 'Dashboard 登录 token：'
+      "$TF" -chdir="$ROOT/terraform/dashboard" output -raw dashboard_token
+      echo
+    fi
+  else
+    msg 'Dashboard URL unavailable. Check the dashboard deployment and state access.' '未取得 Dashboard 地址，请检查部署和 state 访问权限。'
+  fi
+  msg 'To reveal credentials in a private terminal: scripts/deploy.sh output --show-secrets' '仅在可信终端查看凭据：scripts/deploy.sh output --show-secrets'
 }
 
 if [ "$STAGE" = output ]; then
-  command -v "$TF" >/dev/null || { echo "缺少命令：$TF" >&2; exit 1; }
-  az account show >/dev/null 2>&1 || { echo "请先 az login" >&2; exit 1; }
-  [ -f "$ROOT/terraform/backend.hcl" ] || { echo "缺少 terraform/backend.hcl：尚未部署" >&2; exit 1; }
+  command -v "$TF" >/dev/null || { msg "Missing command: $TF" "缺少命令：$TF" >&2; exit 1; }
+  az account show >/dev/null 2>&1 || { msg 'Run az login first.' '请先 az login。' >&2; exit 1; }
+  [ -f "$ROOT/terraform/backend.hcl" ] || { msg 'Missing terraform/backend.hcl. Run bootstrap first.' '缺少 terraform/backend.hcl，请先执行 bootstrap。' >&2; exit 1; }
   for s in infra platform dashboard; do
     tf_init "$s" >/dev/null
   done
@@ -71,23 +81,26 @@ fi
 
 # ---- 部署前检查 ----
 for c in "$TF" az kubelogin kubectl python3; do
-  command -v "$c" >/dev/null || err "缺少命令：$c"
+  command -v "$c" >/dev/null || err "Missing command: $c" "缺少命令：$c"
 done
-report_env "工具检查"
-az account show >/dev/null 2>&1 || { echo "请先 az login" >&2; exit 1; }
+report_env "$(msg 'Tools' '工具检查')"
+az account show >/dev/null 2>&1 || { msg 'Run az login first.' '请先 az login。' >&2; exit 1; }
 
 load_env
 validate_env
 check_no_tfvars
-log "在线检查 Azure 订阅 $AZURE_SUBSCRIPTION_ID（区域 $AZURE_LOCATION、VM 规格与配额等）"
-validate_azure
+log "Checking Azure configuration: $AZURE_LOCATION ($STAGE)" "在线检查 Azure 配置：$AZURE_LOCATION（$STAGE）"
+validate_azure "$STAGE"
 export_tf_vars
-echo "配置检查通过：资源组 $RESOURCE_GROUP，区域 $AZURE_LOCATION，沙箱节点 ${ORCH_POOL_MIN_COUNT}–${ORCH_POOL_MAX_COUNT} × $ORCH_POOL_VM_SIZE"
+msg "Checks passed: $RESOURCE_GROUP in $AZURE_LOCATION, ${ORCH_POOL_MIN_COUNT}–${ORCH_POOL_MAX_COUNT} × $ORCH_POOL_VM_SIZE sandbox nodes" "配置检查通过：资源组 $RESOURCE_GROUP，区域 $AZURE_LOCATION，沙箱节点 ${ORCH_POOL_MIN_COUNT}–${ORCH_POOL_MAX_COUNT} × $ORCH_POOL_VM_SIZE"
 [ "$STAGE" = check ] && exit 0
+if [[ $STAGE != infra-plan ]]; then
+  msg 'This operation may incur Azure charges. See docs/cost.md.' '此操作可能产生 Azure 费用，详见 docs/zh/cost.md。'
+fi
 
 # ---- 各阶段 ----
 need_backend() {
-  [ -f "$ROOT/terraform/backend.hcl" ] || { echo "缺少 terraform/backend.hcl，请先执行 $0 bootstrap" >&2; exit 1; }
+  [ -f "$ROOT/terraform/backend.hcl" ] || { msg "Missing terraform/backend.hcl. Run $0 bootstrap first." "缺少 terraform/backend.hcl，请先执行 $0 bootstrap" >&2; exit 1; }
   wait_state_access
 }
 
@@ -101,24 +114,24 @@ wait_state_access() {
     if az storage blob list --account-name "$sa" -c "$ct" --auth-mode login --num-results 1 -o none 2>/dev/null; then
       return 0
     fi
-    [ "$i" = 1 ] && echo "等待 state 存储账号 $sa 的 Blob 数据权限生效（新授予的角色通常需要 1-10 分钟）..."
+    [ "$i" = 1 ] && msg 'Waiting for state storage permissions (usually 1–10 minutes)...' '等待 state 存储账号的 Blob 数据权限生效（通常需要 1–10 分钟）...'
     sleep 10
   done
-  echo "10 分钟后仍无法访问 $sa/$ct：请确认当前身份有 Storage Blob Data Contributor 角色，且部署机能经私有终结点访问该存储账号" >&2
+  msg 'State storage unavailable after 10 minutes. Check Storage Blob Data Contributor and endpoint connectivity.' '10 分钟后仍无法访问 state。请检查 Storage Blob Data Contributor 角色和网络连通性。' >&2
   exit 1
 }
 
 bootstrap() {
-  log "bootstrap：创建资源组 $RESOURCE_GROUP 与 Terraform state 存储账号"
+  log "bootstrap: resource group $RESOURCE_GROUP and state storage" "bootstrap：创建资源组 $RESOURCE_GROUP 与 Terraform state 存储账号"
   "$TF" -chdir="$ROOT/terraform/bootstrap" init -input=false
   "$TF" -chdir="$ROOT/terraform/bootstrap" apply -input=false -auto-approve
   "$TF" -chdir="$ROOT/terraform/bootstrap" output -raw backend_config > "$ROOT/terraform/backend.hcl"
-  echo "已写入 terraform/backend.hcl"
+  msg 'Wrote terraform/backend.hcl' '已写入 terraform/backend.hcl'
 }
 
 infra() (
   need_backend
-  log "infra：检查 $RESOURCE_GROUP 的网络、AKS 节点池、Redis、Blob、DNS 变更"
+  log "infra: reviewing network, AKS, Redis, Blob and DNS changes in $RESOURCE_GROUP" "infra：检查 $RESOURCE_GROUP 的网络、AKS 节点池、Redis、Blob、DNS 变更"
   tf_init infra
   # 计划可能含敏感值。只在本仓库的 .terraform 下短暂保留，并且只应用检查过的同一份计划。
   local dir plan notice answer
@@ -132,10 +145,10 @@ infra() (
     echo "$notice" >&2
     if [[ $STAGE == infra-plan ]]; then return 0; fi
     if [[ $STAGE != infra || ! -t 0 ]]; then
-      echo '维护操作禁止自动执行。按 docs/zh/operations.md 完成准备后在终端单独执行 scripts/deploy.sh infra。' >&2
+      msg 'Maintenance needs confirmation. Follow docs/operations.md and run scripts/deploy.sh infra in a terminal.' '维护操作禁止自动执行。按 docs/zh/operations.md 完成准备后在终端单独执行 scripts/deploy.sh infra。' >&2
       exit 1
     fi
-    read -r -p "核对维护条件与回退方案后输入 aks-$NAME_PREFIX 确认：" answer
+    read -r -p "$(msg "Review the maintenance and rollback plan. Type aks-$NAME_PREFIX to proceed: " "核对维护条件与回退方案后输入 aks-$NAME_PREFIX 确认：")" answer
     [[ $answer == "aks-$NAME_PREFIX" ]] || exit 1
   fi
   if [[ $STAGE == infra-plan ]]; then return 0; fi
@@ -144,43 +157,60 @@ infra() (
   local ns
   ns="$("$TF" -chdir="$ROOT/terraform/infra" output -json dns_name_servers)"
   if [ "$ns" != "[]" ]; then
-    log "请在域名注册商处把 NS 委派到：$ns（委派生效前证书会一直 pending）"
+    log "Delegate your DNS zone to $ns before certificate issuance." "请在域名注册商处把 NS 委派到：$ns（委派生效前证书会一直 pending）"
   fi
 )
 
 platform() {
   need_backend
-  log "platform：Envoy Gateway、cert-manager、E2B chart（首次含 base 模板构建，约 10-20 分钟）"
+  log 'platform: Envoy Gateway, optional cert-manager and E2B (including the first base build)' 'platform：Envoy Gateway、可选的 cert-manager、E2B chart（首次含 base 模板构建）'
   local sa
   sa="$(backend_value storage_account_name)"
   tf_init platform
   "$TF" -chdir="$ROOT/terraform/platform" apply -input=false -auto-approve \
     -var="state_storage_account_name=$sa" ${REPLACE[@]+"${REPLACE[@]}"}
 
-  log "platform 部署完成"
+  log 'Platform deployed' 'platform 部署完成'
 }
 
 dashboard() {
   need_backend
-  log "dashboard：ACR 构建镜像（dashboard/Dockerfile）并部署到 Azure Container Apps"
+  log 'dashboard: building in ACR and deploying to Azure Container Apps' 'dashboard：ACR 构建镜像并部署到 Azure Container Apps'
   local sa
   sa="$(backend_value storage_account_name)"
   tf_init dashboard
+  if [[ $DASHBOARD_AUTH_MODE == token ]]; then
+    local current
+    current=$("$TF" -chdir="$ROOT/terraform/dashboard" output -raw dashboard_auth_mode 2>/dev/null || true)
+    if [[ $current == entra ]]; then
+      local answer
+      msg 'This switch deletes the managed Entra registration and restores shared-token access.' '此切换会删除托管的 Entra 注册并恢复共享令牌访问。' >&2
+      [[ $STAGE == dashboard && -t 0 ]] || exit 1
+      read -r -p "$(msg "Type $RESOURCE_GROUP to confirm: " "输入 $RESOURCE_GROUP 确认：")" answer
+      [[ $answer == "$RESOURCE_GROUP" ]] || exit 1
+    fi
+  fi
   "$TF" -chdir="$ROOT/terraform/dashboard" apply -input=false -auto-approve \
     -var="state_storage_account_name=$sa"
 }
 
 done_msg() {
-  log "部署完成"
+  log 'Deployment complete' '部署完成'
   show_outputs
-  echo "之后可随时运行 scripts/deploy.sh output 再次查看以上信息。"
 }
 
 case "$STAGE" in
   bootstrap) bootstrap ;;
   infra-plan|infra) infra ;;
-  platform) platform && done_msg ;;
-  dashboard) dashboard && done_msg ;;
+  # Bash disables errexit inside a function used as an && condition.
+  platform)
+    platform
+    done_msg
+    ;;
+  dashboard)
+    dashboard
+    done_msg
+    ;;
   all)
     [ -f "$ROOT/terraform/backend.hcl" ] || bootstrap
     infra

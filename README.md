@@ -2,106 +2,115 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-### 📖 [Read the documentation →](https://dmfh330.github.io/e2b-on-aks/)
+[![Checks](https://github.com/dmfh330/e2b-on-aks/actions/workflows/check.yml/badge.svg)](https://github.com/dmfh330/e2b-on-aks/actions/workflows/check.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![E2B Embed v0.32.0](https://img.shields.io/badge/E2B_Embed-v0.32.0-2463eb)](charts/e2b/values.yaml)
+[![Documentation](https://img.shields.io/badge/docs-English_%2F_中文-14805e)](https://dmfh330.github.io/e2b-on-aks/)
 
-[Quickstart](https://dmfh330.github.io/e2b-on-aks/quickstart) · [Architecture](https://dmfh330.github.io/e2b-on-aks/architecture) · [Deployment](https://dmfh330.github.io/e2b-on-aks/deployment) · [Operations](https://dmfh330.github.io/e2b-on-aks/operations) · [Troubleshooting](https://dmfh330.github.io/e2b-on-aks/troubleshooting) · [中文](https://dmfh330.github.io/e2b-on-aks/zh/)
+Run [E2B](https://github.com/e2b-dev/runtime) Firecracker sandboxes across multiple Azure Kubernetes Service nodes. Deploy with Terraform, scale with sandbox memory demand, and resume a paused sandbox on another host using Azure Blob Storage.
 
-> This project is a community sample. It is not an official Microsoft or E2B product and comes with no official support. It is released under the [Apache-2.0](LICENSE) license.
+[Quickstart](https://dmfh330.github.io/e2b-on-aks/quickstart) · [Architecture](https://dmfh330.github.io/e2b-on-aks/architecture) · [Costs](https://dmfh330.github.io/e2b-on-aks/cost) · [Tested versions and roadmap](https://dmfh330.github.io/e2b-on-aks/release) · [Field reports](https://dmfh330.github.io/e2b-on-aks/reports/)
 
-Deploy a complete self-hosted [E2B](https://github.com/e2b-dev/runtime) environment on Azure Kubernetes Service with Terraform: the API, client-proxy, **multiple Firecracker sandbox nodes**, template build nodes, and managed services such as Redis and Blob. You bring your own PostgreSQL and provide its connection string in `.env` before deployment.
+![Dashboard showing sandbox placement on two nodes and recent activity](docs/public/screens/overview.png)
 
-- Sandbox nodes form an autoscaling node pool (2–3 nodes by default): this project's `orch-autoscaler` scales out based on the hugepages used by sandboxes, and before scaling in it first stops a node from accepting new sandboxes, waits for the existing ones to finish, and only then deletes the node. Sandboxes are scheduled across nodes. Templates and snapshots are stored in Azure Blob, so a paused sandbox can be resumed on any node.
-- **This project includes its own sandbox abuse monitoring** with two independent kinds of signals: **suspected mining (`Suspected mining`)** is based on sandbox resource metrics, and **suspected public network scan (`Suspected scan`)** is based on the outbound destination IPs and ports recorded by the node firewall, counting both allowed and blocked connections. The Dashboard shows results by Sandbox ID under **Sandboxes → Abuse monitoring**; after a sandbox ends, you can still review the scan evidence by time range under **Observability → Egress review**. See [rules and verification results](https://dmfh330.github.io/e2b-on-aks/abuse-monitoring).
-- Ships with a **Dashboard** (Next.js + shadcn/ui, deployed to Azure Container Apps, public HTTPS, single-token authentication): view and manage sandboxes, orchestrator nodes, templates, and Azure resources in one place. The Observability page shows sandbox metrics, lifecycle events, host statistics, and service OTel metrics and logs from ClickHouse. It also supports read-only browsing of the E2B database tables and provides curl, CLI, and SDK examples (Quickstart). See [Dashboard](https://dmfh330.github.io/e2b-on-aks/dashboard).
-- **This project's own node collector, `sandbox-node-collector`**: one Pod per sandbox node. `metrics` fills in per-sandbox disk throughput, IOPS, and network receive/transmit volume; `tracer` and `writer` capture and store outbound TCP firewall decisions. The two pipelines have independent switches and serve, respectively, resource charts and mining detection, and egress investigation and scan detection. See [observability architecture](https://dmfh330.github.io/e2b-on-aks/architecture#observability-data-flow).
-- **Low-cost default configuration** ([estimated at about $818/month, including the on-demand Dashboard and fully private access, excluding usage such as your own PostgreSQL and traffic](https://dmfh330.github.io/e2b-on-aks/cost#azure-usage-cost-estimate)): system 1 × D4as_v6, orch 2 × D4s_v6, build 1 × D4ds_v6, AKS Free tier, non-HA Redis Balanced_B0, LRS storage, single-replica control plane. Stopping and starting the build pool on demand, with only 30 hours of builds per month, comes to about $644/month. For production, adjust according to [Operations](https://dmfh330.github.io/e2b-on-aks/operations#cost-eastus2-approximate-on-demand-prices).
-- Azure resources created directly by Terraform are grouped in the `RESOURCE_GROUP` from `.env` (default `e2b-on-aks`). AKS nodes and the underlying Container Apps resources can live in managed resource groups that Azure creates automatically. See [Deployment](https://dmfh330.github.io/e2b-on-aks/deployment#resource-groups).
+*Dashboard preview with synthetic data. [View Nodes, Sandboxes, Observability and Sandbox detail](https://dmfh330.github.io/e2b-on-aks/dashboard#screenshots).*
 
-## Component ownership and update paths
+## What has been verified
 
-**Official E2B open source capabilities and Azure managed services come first; this project adds something only when the existing capabilities cannot meet a requirement.** The current runtime is aligned with E2B Embed **v0.32.0**, using the released public images and binaries without modifying E2B source code.
+| Scenario | Azure field result |
+|---|---|
+| Parallel creation | Eight sandboxes completed command, file and HTTP checks in 5.4 seconds, four per node. |
+| Cross-node recovery | A sandbox paused on one host resumed on another with its marker intact. A separate test verified file contents in both directions between D4s_v6 and D4ds_v6. |
+| Scale-out | Fourteen 512 MiB sandboxes triggered a third node. The API saw it ready about 117 seconds after AKS triggered scale-out; the fifteenth sandbox ran there. |
+| Scale-in | In a separate run the controller drained a third node and AKS returned to two nodes. |
 
-| Ownership | What this solution uses | Update path |
-|---|---|---|
-| **Official E2B open source** | API, client-proxy, orchestrator, template-manager, envd, migrators, seed, and the upstream `tools` | Update [`charts/e2b/values.yaml`](charts/e2b/values.yaml) and `Chart.yaml` to the upstream Embed release, then deploy `platform` |
-| **Azure managed** | AKS, VNet/NAT/load balancing, Azure Managed Redis, Blob, DNS, managed identities; the Dashboard uses ACR, Container Apps, and Log Analytics. You provide PostgreSQL; Azure Database for PostgreSQL Flexible Server is recommended | Terraform `bootstrap`, `infra`, and `dashboard` are maintained separately by resource; existing AKS clusters are upgraded following the [AKS upgrade procedure](https://dmfh330.github.io/e2b-on-aks/operations#aks-and-node-images) |
-| **Built and adapted by this project** | Terraform and multi-node Helm configuration, `node-prep`, `orch-autoscaler`, `sandbox-node-collector`, Dashboard, and sandbox abuse monitoring | Update `platform` for the collector and node adaptations; update `dashboard` for abuse detection rules, scoring, and UI |
+These observations come from separate [eastus2 runs](https://dmfh330.github.io/e2b-on-aks/reports/multinode-eastus2) on December 18–23, 2026 using AKS 1.34.12 and E2B Embed v0.32.0. They describe those workloads only. **A fresh deployment with AKS 1.37, chart 0.4.0 and the new optional controls is pending cloud verification.**
 
-ClickHouse, Vector, OpenTelemetry Collector, Envoy Gateway, and cert-manager are third-party open source dependencies that use their own releases. For their versions and where to configure them, see [choosing the upgrade path by component](https://dmfh330.github.io/e2b-on-aks/operations#choosing-the-upgrade-path-by-component); for item-by-item ownership, see the [architecture document](https://dmfh330.github.io/e2b-on-aks/architecture#component-ownership).
+## How it works
 
+```mermaid
+flowchart LR
+  sdk[SDK / CLI] --> gw[Envoy Gateway]
+  subgraph aks[Azure Kubernetes Service]
+    gw --> api[E2B API]
+    gw --> proxy[Client proxy]
+    api --> a[Orchestrator A · Firecracker]
+    api --> b[Orchestrator B · Firecracker]
+    api --> builder[Template manager]
+    proxy --> a
+    proxy --> b
+    ctl[orch-autoscaler] -->|Read demand and drain| api
+    ctl -->|Placeholder pods| ca[AKS Cluster Autoscaler]
+  end
+  a <--> blob[(Blob · templates and snapshots)]
+  b <--> blob
+  builder --> blob
+  api --> redis[(Azure Managed Redis)]
+  api --> pg[(Your PostgreSQL)]
+  dash[Dashboard · Container Apps] -->|Internal LB| api
 ```
-Internet ─► Envoy Gateway (static public IP, *.domain wildcard certificate)
-              ├─ api.<domain> ─► api ×1 ──(K8s Pod discovery, gRPC <nodeIP>:5008)─┐
-              └─ *.<domain>   ─► client-proxy ×1 ──(<nodeIP>:5007)────────────────┤
-                                                                                  ▼
-                        [Azure] AKS orch node pool: each node runs [official E2B] orchestrator + Firecracker microVMs
-                        [Azure] AKS build node pool: runs [official E2B] template-manager
 
-Metrics data flow (each orch node):
-  [official E2B] sandbox envd → orchestrator ── CPU, memory, disk capacity ───────────────────┐
-  [this project] sandbox-node-collector (metrics) ─ disk throughput, IOPS, network rx/tx ─────┤
-                                                                                              ▼
-                        [third-party OSS] OpenTelemetry Collector → ClickHouse → [this project] Dashboard and abuse monitoring
-                                                                                 hosted by [Azure] Container Apps
-Egress audit (same Pod): TCP firewall decision → tracer → node queue → writer → ClickHouse → Dashboard suspected scans and historical review
-  Shared: [Azure] Managed Redis, Blob (templates / build-cache) · PostgreSQL (bring your own)
-```
+- **Multi-node scheduling.** The API discovers orchestrators through Kubernetes. [`orch-autoscaler`](charts/e2b/files/orch-autoscaler.py) converts sandbox memory demand into pending pods for AKS. Before scale-in it stops new placements, checks for outstanding work and hands the idle host to AKS.
+- **Observability.** The [Dashboard](https://dmfh330.github.io/e2b-on-aks/dashboard) combines E2B API data, ClickHouse metrics, logs, node-level disk and network counters and [abuse monitoring](https://dmfh330.github.io/e2b-on-aks/abuse-monitoring). Operators can review flagged activity by sandbox.
+- **Optional operations.** Configure [Microsoft Entra roles, time-limited build windows, operational alerts and availability zones](https://dmfh330.github.io/e2b-on-aks/advanced). These features are off by default. See the [Entra](examples/entra.env.example) and [multi-zone](examples/multi-zone.env.example) overrides before enabling them.
+- **Upgrades.** This project uses published E2B images and binaries without modifying E2B source. The [Helm chart](charts/e2b), [Terraform modules](terraform), [Dashboard](dashboard) and [verification scripts](scripts) live here. See [component ownership](https://dmfh330.github.io/e2b-on-aks/architecture#component-ownership) and [upgrade procedures](https://dmfh330.github.io/e2b-on-aks/operations#upgrades).
 
-## Quick start
+## Before you deploy
 
-For the full walkthrough, see the [Quickstart](https://dmfh330.github.io/e2b-on-aks/quickstart) on the documentation site.
+Allow **45–65 minutes**, plus firewall and DNS changes. Bring a dedicated PostgreSQL database, an Azure subscription with permission to assign roles and at least **16 regional vCPUs** across the required families. Check [dependencies and quotas](https://dmfh330.github.io/e2b-on-aks/deployment).
+
+| Starting point | Configuration | Monthly estimate |
+|---|---|---:|
+| [Evaluation](examples/evaluation.env.example) | 1 system, 2 sandbox and 1 build node; shared NAT; two private endpoints | $795.28 |
+| [Private data access](examples/private-network.env.example) | Same four nodes, five private endpoints | $817.68 |
+| Private data access with scheduled builds | Keep both sandbox nodes. Run the build pool 30 hours per month. | $643.38 |
+| [Production reference](examples/production.env.example) | Additional system capacity, replicated API and proxy, Standard tier, HA Redis and ZRS | [Size for your workload](https://dmfh330.github.io/e2b-on-aks/cost) |
+
+The [pricing model](https://dmfh330.github.io/e2b-on-aks/cost#azure-usage-cost-estimate) uses a December 2026 retail snapshot and 730 hours per month. PostgreSQL, traffic, logs and other usage cost extra. The evaluation profile has single points of failure. The public Dashboard defaults to a shared operator token. An empty `DOMAIN` enables HTTP for temporary tests only. Configure HTTPS and trusted networks before sending sensitive traffic.
+
+## Quickstart
 
 ```bash
+git clone https://github.com/dmfh330/e2b-on-aks.git
+cd e2b-on-aks
 az login
-cp .env.example .env        # all deployment configuration lives here: at minimum set AZURE_SUBSCRIPTION_ID and PG_CONNECTION
-scripts/deploy.sh check     # checks every .env variable plus subscription, region, VM sizes, and quota; lists failures and exits
-scripts/deploy.sh           # bootstrap → infra → platform → dashboard, about 45–65 minutes
-scripts/deploy.sh check-egress # after deployment, read-only check of egress IPs, LB rules, and NAT associations
-scripts/deploy.sh output    # read-only: reprint the API address, API key, SDK environment variables, kubeconfig command, dashboard address and token at any time
+cp .env.example .env       # Set AZURE_SUBSCRIPTION_ID, PG_CONNECTION and a new resource group
+python3 scripts/estimate-azure-cost.py
+scripts/deploy.sh check
+```
 
+**The next commands create billable resources.** Follow the [full walkthrough](https://dmfh330.github.io/e2b-on-aks/quickstart), including PostgreSQL extensions and permissions.
+
+```bash
+scripts/deploy.sh bootstrap
+scripts/deploy.sh infra
+terraform -chdir=terraform/infra output -raw aks_egress_ip
+# Allow this IP for public PostgreSQL, or verify private routing. Delegate DNS if using HTTPS.
+scripts/deploy.sh platform
+scripts/deploy.sh dashboard
+scripts/deploy.sh check-egress
+scripts/deploy.sh output
+```
+
+Run a sandbox in a private terminal with `uv` and Python 3.10+:
+
+```bash
 eval "$(terraform -chdir=terraform/platform output -raw sdk_env)"
-python3 -c "from e2b import Sandbox; s=Sandbox.create(); print(s.commands.run('uname -a').stdout)"
+uv run --no-project --with e2b==2.68.1 python - <<'PY'
+from e2b import Sandbox
+
+sandbox = Sandbox.create(timeout=120)
+try:
+    print(sandbox.commands.run('uname -a').stdout)
+finally:
+    sandbox.kill()
+PY
 ```
 
-To verify multi-node operation, see [Multi-node verification](https://dmfh330.github.io/e2b-on-aks/verification). For an existing environment, run `scripts/deploy.sh infra-plan` first to preview changes. Change VM sizes and [switch to LB egress](https://dmfh330.github.io/e2b-on-aks/operations#switching-aks-egress) separately, keeping a rollback path for each.
+Next, [verify multi-node placement and recovery](https://dmfh330.github.io/e2b-on-aks/verification). Deleting a sandbox leaves infrastructure running. Follow [teardown](https://dmfh330.github.io/e2b-on-aks/operations#destroy) when finished. Keep `.env`, Terraform state, `backend.hcl` and credential output private. Back up deployment files before changing machines.
 
-## Documentation
+## Operations and support
 
-The documentation is in English; Every page is also available in [Chinese](https://dmfh330.github.io/e2b-on-aks/zh/).
+[Operations](https://dmfh330.github.io/e2b-on-aks/operations) · [Troubleshooting](https://dmfh330.github.io/e2b-on-aks/troubleshooting) · [Backup and recovery](https://dmfh330.github.io/e2b-on-aks/backup) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security reports](SECURITY.md)
 
-| Document | Contents |
-|---|---|
-| [Cost](https://dmfh330.github.io/e2b-on-aks/cost) | Comparison with official Azure BYOC, Azure usage cost, cost reduction options, and the scope of field tests |
-| [Architecture](https://dmfh330.github.io/e2b-on-aks/architecture) | Components, networking, identity, multi-node mechanics, observability, and sandbox abuse monitoring architecture |
-| [Abuse monitoring](https://dmfh330.github.io/e2b-on-aks/abuse-monitoring) | Sandbox abuse monitoring: coverage, detection and review process, test templates, and roadmap |
-| [Deployment](https://dmfh330.github.io/e2b-on-aks/deployment) | Prerequisites, quota, `.env` configuration and pre-deployment checks, step-by-step deployment, domains and certificates, no-domain mode |
-| [Operations](https://dmfh330.github.io/e2b-on-aks/operations) | Scaling, node maintenance, upgrading the E2B version, secret rotation, cost, teardown |
-| [Dashboard](https://dmfh330.github.io/e2b-on-aks/dashboard) | Dashboard: features, authentication, deployment, configuration, local development, and extension |
-| [Troubleshooting](https://dmfh330.github.io/e2b-on-aks/troubleshooting) | Common failures and troubleshooting commands |
-| [Backup and recovery](https://dmfh330.github.io/e2b-on-aks/backup) | Backup, restore, and taking over from a new machine |
-| [Multi-node verification](https://dmfh330.github.io/e2b-on-aks/verification) | Multi-node verification steps |
-| [Field reports](https://dmfh330.github.io/e2b-on-aks/reports/) | Field test reports for each VM size |
-
-## Directory layout
-
-```
-terraform/bootstrap/  remote state storage account (local state, one-time)
-terraform/infra/      RG, VNet/NAT, AKS (system/orch/build), Redis, Blob, DNS, identities and RBAC
-terraform/platform/   Envoy Gateway, cert-manager, key Secret, E2B chart
-terraform/dashboard/  ACR (builds the dashboard image), Container Apps environment and app, managed identity
-charts/e2b/           E2B Helm chart (Gateway routes, api, client-proxy, orchestrator, template-manager, ClickHouse, Vector,
-                      otel-collector, sandbox-node-collector, Jobs)
-dashboard/            management console (Next.js + shadcn/ui, Bun, Dockerfile)
-scripts/              deploy.sh, destroy.sh (lib/env.sh: .env loading and checks), verification scripts verify-*.py,
-                      egress audit profile derivation derive-egress-profile.py, abuse monitoring test templates,
-                      all offline checks check.sh
-tests/                offline unit tests
-docs/                 documentation (English)
-docs/zh/              documentation (Chinese)
-references/           reference material and comparison tests (not part of this project's code, not deployed)
-```
-
-## Notes
-
-- Terraform state contains the PostgreSQL connection string, Redis keys, and team API keys. It is kept in a storage account with shared keys disabled and can be accessed only through Entra ID. `.env`, the bootstrap local state, and `terraform/backend.hcl` exist only on the deployment machine and are listed in `.gitignore`; do not commit them. For how to back them up, see [Backup and recovery](https://dmfh330.github.io/e2b-on-aks/backup).
-- Sandbox nodes use the kubelet managed identity to access Blob. `imds-guard` blocks ordinary Pods from borrowing that identity through IMDS; privileged and hostNetwork Pods are not restricted. See "Security notes" in the architecture document.
+Community reference implementation, maintained independently of Microsoft and E2B. Neither company provides official support for this project. Licensed under [Apache-2.0](LICENSE); see [NOTICE](NOTICE) for third-party material.

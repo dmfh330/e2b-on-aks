@@ -1,0 +1,78 @@
+{{- if .Values.opsAlerts.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: ops-monitor }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: e2b-ops-state }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: ops-monitor }
+data:
+  ops-monitor.py: |
+{{ .Files.Get "files/ops-monitor.py" | indent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: ops-monitor }
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [e2b-ops-state]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: ops-monitor }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: ops-monitor }
+subjects:
+  - { kind: ServiceAccount, name: ops-monitor, namespace: {{ .Release.Namespace }} }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: ops-monitor }
+spec:
+  schedule: {{ .Values.opsAlerts.schedule | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 120
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 180
+      backoffLimit: 0
+      template:
+        spec:
+          restartPolicy: Never
+          serviceAccountName: ops-monitor
+          nodeSelector: { {{ .Values.nodeRole.labelKey }}: {{ .Values.nodeRole.system }} }
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: monitor
+              image: {{ .Values.images.python }}
+              command: [python3, -I, -B, -u, /app/ops-monitor.py]
+              securityContext:
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities: { drop: [ALL] }
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { cpu: 250m, memory: 128Mi }
+              env:
+                - name: WEBHOOK_URL
+                  valueFrom: { secretKeyRef: { name: e2b-ops-alerts, key: WEBHOOK_URL } }
+                - { name: AUTOSCALER, value: {{ .Values.orchAutoscaler.enabled | quote }} }
+                - { name: OTEL, value: {{ .Values.otelCollector.enabled | quote }} }
+                {{- include "e2b.secretEnv" (list . "ADMIN_TOKEN" "ADMIN_TOKEN") | nindent 16 }}
+                {{- include "e2b.secretEnv" (list . "CLICKHOUSE_DASHBOARD_PASSWORD" "CLICKHOUSE_DASHBOARD_PASSWORD") | nindent 16 }}
+              volumeMounts:
+                - { name: script, mountPath: /app, readOnly: true }
+          volumes:
+            - name: script
+              configMap: { name: ops-monitor }
+{{- end }}

@@ -19,6 +19,8 @@ export type E2BNode = {
   version: string;
   commit: string;
   status: NodeStatus;
+  statusOwner?: string;
+  outstandingWork?: number;
   statusChangedAt: string;
   sandboxCount: number;
   sandboxStartingCount: number;
@@ -35,6 +37,7 @@ export type E2BNode = {
     allocatedMemoryBytes: number;
     hugePagesTotal: number;
     hugePagesUsed: number;
+    hugePagesReserved?: number;
     hugePageSizeBytes: number;
   };
 };

@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/lib/env.sh"
-usage='用法：bash scripts/build-pool.sh status | start [--hold 分钟] | release | stop --builds-paused'
+usage=$(msg 'Usage: bash scripts/build-pool.sh status | start [--hold minutes] | release | stop --builds-paused' '用法：bash scripts/build-pool.sh status | start [--hold 分钟] | release | stop --builds-paused')
 hold=''
 case "$#:$*" in
   1:status|1:start|1:release|'2:stop --builds-paused') ;;
@@ -16,7 +16,7 @@ if [[ -z $hold ]]; then
   hold=${BUILD_POOL_AUTO_STOP_MINUTES:-0}
   [[ $hold =~ ^[1-9][0-9]*$ ]] || hold=60
 fi
-fail() { echo "$*" >&2; exit 1; }
+fail() { msg "$@" >&2; exit 1; }
 cluster=(--subscription "$AZURE_SUBSCRIPTION_ID" -g "$RESOURCE_GROUP" --only-show-errors)
 name="aks-$NAME_PREFIX"
 pool=("${cluster[@]}" --cluster-name "$name" -n build)
@@ -25,9 +25,9 @@ info=$(az aks nodepool show "${pool[@]}" -o json)
 power=$(jq -r '.powerState.code' <<<"$info")
 echo "$RESOURCE_GROUP/$name: $(jq -r '.powerState.code' <<<"$aks"), build: $power ($(jq -r .provisioningState <<<"$info"))"
 [[ $1 == status ]] && exit 0
-jq -e '.powerState.code == "Running" and .provisioningState == "Succeeded" and (.nodeProvisioningProfile.mode // "Manual") == "Manual"' <<<"$aks" >/dev/null || fail '需要 Running/Succeeded 且未启用 NAP 的集群。'
-jq -e '.mode == "User" and .provisioningState == "Succeeded" and .nodeLabels["e2b.dev/role"] == "builder"' <<<"$info" >/dev/null || fail 'build 池类型、状态或标签不匹配。'
-[[ $power == Running || $power == Stopped ]] || fail '节点池状态不稳定。'
+jq -e '.powerState.code == "Running" and .provisioningState == "Succeeded" and (.nodeProvisioningProfile.mode // "Manual") == "Manual"' <<<"$aks" >/dev/null || fail 'Requires a running, healthy cluster with NAP disabled.' '需要 Running/Succeeded 且未启用 NAP 的集群。'
+jq -e '.mode == "User" and .provisioningState == "Succeeded" and .nodeLabels["e2b.dev/role"] == "builder"' <<<"$info" >/dev/null || fail 'Unexpected build pool type, state or label.' 'build 池类型、状态或标签不匹配。'
+[[ $power == Running || $power == Stopped ]] || fail 'Wait for the node pool operation to finish.' '节点池状态不稳定。'
 [[ $1 == stop && $power == Stopped ]] && exit 0
 [[ $1 == release && $power == Stopped ]] && exit 0
 
@@ -49,23 +49,25 @@ write_lease() {
 }
 if [[ $1 == release ]]; then
   write_lease 0
-  echo '租约已释放，无活动构建时 build-pool-reaper 会在下一轮（约 5 分钟内）停池。'
+  msg 'CLI lease released. The reaper waits for active builds and any Dashboard lease.' '已释放 CLI 租约；回收器会等待构建结束和 Dashboard 租约到期。'
   exit 0
 fi
 if [[ $1 == start ]]; then
-  write_lease $(( $(date +%s) + hold * 60 ))
-  echo "构建租约：$hold 分钟（至 $(date -d "@$(( $(date +%s) + hold * 60 ))" '+%F %T %Z')）"
+  expires=$(( $(date +%s) + hold * 60 ))
+  write_lease "$expires"
+  end_time=$(date -d "@$expires" '+%F %T %Z')
+  msg "Build lease: $hold minutes, until $end_time. Running nodes incur charges." "构建租约：$hold 分钟（至 $end_time）。运行节点会产生费用。"
   if [[ $power == Stopped ]]; then az aks nodepool start "${pool[@]}" -o none; fi
   # 整个集群停机再启动后，已停的池可能恢复为“自动伸缩关闭、0 台”，nodepool start 不会自行恢复。
   if [[ $(az aks nodepool show "${pool[@]}" --query enableAutoScaling -o tsv) != true ]]; then
-    echo "build 池自动伸缩已关闭，按 .env 恢复为 $BUILD_POOL_MIN_COUNT–$BUILD_POOL_MAX_COUNT 台"
+    msg "Restoring build pool autoscaling: $BUILD_POOL_MIN_COUNT–$BUILD_POOL_MAX_COUNT nodes" "build 池自动伸缩已关闭，按 .env 恢复为 $BUILD_POOL_MIN_COUNT–$BUILD_POOL_MAX_COUNT 台"
     az aks nodepool update "${pool[@]}" --enable-cluster-autoscaler \
       --min-count "$BUILD_POOL_MIN_COUNT" --max-count "$BUILD_POOL_MAX_COUNT" -o none
   fi
   kubectl -n e2b wait --for=create pod -l app.kubernetes.io/name=template-manager --timeout=10m
   kubectl -n e2b wait --for=condition=Ready pod -l app.kubernetes.io/name=template-manager --timeout=10m
   kubectl -n e2b get pods -l app.kubernetes.io/name=template-manager -o wide
-  echo '构建 Pod 已就绪，提交构建前还需等待 API 完成服务发现。'
+  msg 'Build pods ready. Wait for API discovery before submitting a build.' '构建 Pod 已就绪，提交构建前还需等待 API 完成服务发现。'
   exit 0
 fi
 
@@ -103,6 +105,10 @@ spec:
 YAML
 )
 kubectl -n e2b wait "$check_job" --for=condition=complete --timeout=100s
-[[ $(kubectl -n e2b logs "$check_job") == 0 ]] || fail '检测到活动构建或检查结果异常，拒绝停池。'
+[[ $(kubectl -n e2b logs "$check_job") == 0 ]] || fail 'Active builds or inconclusive result. Refusing to stop.' '检测到活动构建或检查结果异常，拒绝停池。'
+if [[ $DASHBOARD_BUILD_CONTROL == true ]]; then
+  dashboard_until=$(kubectl -n e2b-build-control get configmap build-request -o json | jq -er 'if (.data // {}) == {} then "0" else .data.until end')
+  [[ $dashboard_until =~ ^[0-9]+$ && $dashboard_until -le $(date +%s) ]] || fail 'Dashboard build window active or invalid. Refusing to stop.' 'Dashboard 构建租约有效或无法确认，拒绝停池。'
+fi
 az aks nodepool stop "${pool[@]}" -o none
 az aks nodepool show "${pool[@]}" --query powerState.code -o tsv

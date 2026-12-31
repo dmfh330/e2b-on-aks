@@ -4,6 +4,8 @@ build 节点池空闲回收。上游在没有 template-manager 时直接返回 5
 本 CronJob 在租约过期且 active_template_builds 为 0 时停止节点池。
 */ -}}
 {{- with .Values.buildReaper }}
+{{- if and .dashboardControl (not .enabled) }}{{ fail "buildReaper.dashboardControl requires buildReaper.enabled" }}{{ end }}
+{{- if and .dashboardControl (ne .agentPool "build") }}{{ fail "Dashboard can only manage the build pool" }}{{ end }}
 {{- if .enabled }}
 {{- $idle := int .idleMinutes }}
 {{- if lt $idle 15 }}
@@ -80,6 +82,10 @@ spec:
           volumes:
             - name: work
               emptyDir: {}
+            {{- if .dashboardControl }}
+            - name: controller
+              configMap: { name: build-window-controller }
+            {{- end }}
           initContainers:
             - name: active-builds
               image: {{ $.Values.images.postgresClient }}
@@ -110,6 +116,12 @@ spec:
                 - { name: RESOURCE_GROUP, value: {{ .resourceGroup | quote }} }
                 - { name: CLUSTER_NAME, value: {{ .clusterName | quote }} }
                 - { name: AGENT_POOL, value: {{ .agentPool | quote }} }
+              {{- if .dashboardControl }}
+                - { name: POOL_REGION, value: {{ .location | quote }} }
+                - { name: MIN_COUNT, value: {{ .minCount | quote }} }
+                - { name: MAX_COUNT, value: {{ .maxCount | quote }} }
+              command: [python3, -I, -B, -u, /app/build-window.py]
+              {{- else }}
               command: [bash, -euo, pipefail, -c]
               args:
                 - |
@@ -148,8 +160,12 @@ spec:
                   check_lease
                   az aks nodepool stop "${pool[@]}" --no-wait -o none
                   echo "stop requested for $AGENT_POOL"
+              {{- end }}
               volumeMounts:
                 - { name: work, mountPath: /work }
+                {{- if .dashboardControl }}
+                - { name: controller, mountPath: /app, readOnly: true }
+                {{- end }}
               resources:
                 requests: { cpu: 50m, memory: 128Mi }
                 limits: { memory: 384Mi }

@@ -4,6 +4,7 @@ mock_provider "azurerm" {
   }
 }
 mock_provider "random" {}
+mock_provider "azuread" {}
 
 variables {
   subscription_id            = "00000000-0000-4000-8000-000000000000"
@@ -50,6 +51,10 @@ run "disabled_database" {
   command = plan
   variables { dashboard_postgres_mode = "disabled" }
   assert {
+    condition     = length(azuread_application.dashboard) == 0 && length(azuread_service_principal.dashboard) == 0 && output.dashboard_auth_mode == "token"
+    error_message = "Legacy deployments do not provision Entra apps."
+  }
+  assert {
     condition = (
       output.dashboard_outbound_ip == null && output.dashboard_outbound_type == "containerApps" &&
       !contains(azurerm_container_app.dashboard.secret[*].name, "postgres-connection-string") &&
@@ -65,6 +70,13 @@ run "private_database" {
   assert {
     condition     = output.dashboard_outbound_ip == null && contains(azurerm_container_app.dashboard.template[0].container[0].env[*].name, "POSTGRES_CONNECTION_STRING")
     error_message = "已确认私网连通时，Dashboard 应继续访问 PostgreSQL。"
+  }
+  assert {
+    condition = (
+      contains(azurerm_container_app.dashboard.template[0].container[0].env[*].name, "CONFIG_REVISION") &&
+      issensitive(terraform_data.secret_revision.triggers_replace) && issensitive(output.dashboard_token)
+    )
+    error_message = "Dashboard secret changes must trigger a revision without printing secrets."
   }
 }
 

@@ -14,4 +14,4 @@ export const GET = handle(async (req, ctx: RouteContext<"/api/db/[schema]/[table
     search: p.get("q") ?? undefined,
     filters,
   });
-});
+}, "Administrator");

@@ -4,6 +4,8 @@
 
 **Sandboxes → Abuse monitoring** 按 Sandbox ID 并列展示两类独立的滥用信号：疑似挖矿（`Suspected mining`）来自资源遥测；疑似公网扫描（`Suspected scan`）来自出站防火墙判定。同一沙箱可以同时命中两类规则。点击 Sandbox ID 查看各自的证据；沙箱已结束时，可在 **Observability → Egress review** 选择原时段复核留存的扫描证据。两类信号都由运维人工复核，不会自动暂停或终止沙箱。
 
+[Dashboard 界面预览](dashboard.md#界面预览)使用模拟案例展示复核标签。规则效果请参考实测报告。Overview 中的容量提示与[业务告警](advanced.md#业务告警-webhook)不参与滥用评分。Entra 模式下 Viewer 可查看证据，Operator 可以暂停沙箱，仅 Administrator 可终止沙箱。
+
 ## 与上游 E2B Embed 的关系
 
 上游 [E2B Embed](https://github.com/e2b-dev/runtime/blob/983fd58b18c834f18900722b1f9dc3b450bb4429/embed/kubernetes/statefulset.yaml) 提供沙箱资源遥测、日志（如 [`CPU usage threshold exceeded`](https://github.com/e2b-dev/runtime/blob/983fd58b18c834f18900722b1f9dc3b450bb4429/packages/orchestrator/pkg/metrics/sandboxes.go#L305-L322)）和 orchestrator 的 TCP 防火墙。本项目在宿主机补齐按沙箱的磁盘及网络吞吐，用于挖矿判断；另行采集防火墙的放行与阻断判定，用于扫描判断。两套检测规则和 Dashboard 复核界面均由本项目维护，无需修改 E2B 源码或在沙箱内安装监测程序。

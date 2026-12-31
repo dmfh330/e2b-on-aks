@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["e2b==2.68.0"]
+# dependencies = ["e2b==2.68.1"]
 # ///
 """构建池唤醒后，从 base 构建临时模板并验证内容；需要 SDK 环境变量。"""
 

@@ -125,6 +125,20 @@ variable "aks_cilium_enabled" {
   default     = false
 }
 
+variable "aks_availability_zones" {
+  description = "Optional zone selection shared by all three pools on new clusters."
+  type        = list(string)
+  default     = []
+  validation {
+    condition = length(var.aks_availability_zones) == 0 || (
+      length(distinct(var.aks_availability_zones)) == length(var.aks_availability_zones) &&
+      length(var.aks_availability_zones) >= 2 && alltrue([for z in var.aks_availability_zones : contains(["1", "2", "3"], z)]) &&
+      var.system_pool.min_count >= length(var.aks_availability_zones) && var.orchestrator_pool.min_count >= length(var.aks_availability_zones)
+    )
+    error_message = "Choose distinct zones (1, 2, 3) and at least one system and sandbox node per selected zone."
+  }
+}
+
 variable "aks_sku_tier" {
   description = "AKS 控制面档位。Free 不收控制面费用（无 SLA）；Standard 约 $73/月，提供 99.95% SLA，生产建议使用。"
   type        = string

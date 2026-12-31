@@ -1,17 +1,22 @@
 "use client";
 
-import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { Suspense, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { AppLogo } from "@/components/app-logo";
-import { api, ApiError } from "@/lib/client/api";
+import { api, ApiError, useApi } from "@/lib/client/api";
 import { setToken } from "@/lib/client/token";
 
 export default function LoginPage() {
-  const router = useRouter();
+  return <Suspense fallback={null}><LoginForm /></Suspense>;
+}
+
+function LoginForm() {
+  const failed = useSearchParams().has("failed");
+  const { data: auth, error: modeError } = useApi<{ mode: "token" | "entra" }>("/api/auth-mode", { refreshInterval: 0 });
   const [value, setValue] = useState("");
   const [error, setError] = useState<string>();
   const [pending, setPending] = useState(false);
@@ -32,7 +37,7 @@ export default function LoginPage() {
       // Check the token against /api/session first; only save it if accepted.
       await api("/api/session", {}, token);
       setToken(token);
-      router.replace("/");
+      window.location.replace("/");
     } catch (err) {
       setError(err instanceof ApiError && err.status === 401 ? "Invalid token" : String(err));
     } finally {
@@ -46,12 +51,19 @@ export default function LoginPage() {
         <CardHeader>
           <AppLogo className="mb-2 size-9" />
           <CardTitle>E2B on AKS Console</CardTitle>
-          <CardDescription>
-            Enter the dashboard token. Get it with <code className="text-xs">scripts/deploy.sh output</code>.
-          </CardDescription>
+          {auth?.mode === "token" && <CardDescription>
+            Enter the Dashboard token. In a private terminal, run{" "}
+            <code className="break-words text-xs">terraform -chdir=terraform/dashboard output -raw dashboard_token</code>.
+          </CardDescription>}
         </CardHeader>
         <CardContent>
-          <form onSubmit={submit} className="grid gap-4">
+          {!auth && <p role="status">{modeError ? "Unable to load sign-in options." : "Loading sign-in options…"}</p>}
+          {auth?.mode === "entra" && <div className="grid gap-4">
+            <p className="text-sm text-muted-foreground">Use the work account assigned to this deployment.</p>
+            {failed && <p role="alert" className="text-sm text-destructive">Sign-in failed. Check your app role or try again.</p>}
+            <Button render={<a href="/auth/sign-in" />} nativeButton={false}>Sign in with Microsoft</Button>
+          </div>}
+          {auth?.mode === "token" && <form onSubmit={submit} className="grid gap-4">
             <div className="grid gap-2">
               <Label htmlFor="token">Token</Label>
               <Input
@@ -68,7 +80,7 @@ export default function LoginPage() {
             <Button type="submit" disabled={pending || !value.trim()}>
               {pending ? "Verifying…" : "Sign in"}
             </Button>
-          </form>
+          </form>}
         </CardContent>
       </Card>
     </main>

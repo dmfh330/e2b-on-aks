@@ -2,9 +2,14 @@ output "dashboard_url" {
   value = "https://${azurerm_container_app.dashboard.ingress[0].fqdn}"
 }
 
-# 登录 dashboard 时输入。明文输出，terraform output / scripts/deploy.sh output 直接打印。
+output "dashboard_auth_mode" {
+  value = var.dashboard_auth_mode
+}
+
+# 仅在受信任的终端用 terraform output -raw dashboard_token 显示。
 output "dashboard_token" {
-  value = nonsensitive(local.dashboard_token)
+  value     = local.dashboard_token
+  sensitive = true
 }
 
 output "image" {

@@ -3,7 +3,7 @@ layout: home
 hero:
   name: E2B on AKS
   text: 在 Azure 上运行多节点 E2B 沙箱
-  tagline: 用 Terraform 在 Azure Kubernetes Service 上部署自托管 E2B。本项目是社区示例，不是 Microsoft 或 E2B 的官方产品。
+  tagline: 用 Terraform 在 AKS 上部署 Firecracker 沙箱，按负载伸缩，在另一台主机恢复已暂停的任务。本项目由社区独立维护，与 Microsoft 和 E2B 无官方隶属关系。
   actions:
     - theme: brand
       text: 快速开始
@@ -11,6 +11,9 @@ hero:
     - theme: alt
       text: 架构
       link: /zh/architecture
+    - theme: alt
+      text: 已验证版本
+      link: /zh/release
 features:
   - title: 多节点沙箱
     details: Firecracker 微虚机分布在多个 AKS 节点上，沙箱节点池自动伸缩。
@@ -22,6 +25,6 @@ features:
     details: AKS、Azure Managed Redis、Blob、Workload Identity，PostgreSQL 由使用者提供。
     link: /zh/deployment
   - title: 成本优先
-    details: 低成本默认配置，附估算依据和进一步降本的方法。
+    details: 默认四台节点约 $795/月，另计 PostgreSQL 和浮动用量。可按构建窗口和私有终结点配置比较成本。
     link: /zh/cost
 ---

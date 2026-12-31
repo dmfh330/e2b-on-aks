@@ -44,7 +44,7 @@ variable "dashboard_min_replicas" {
 }
 
 variable "dashboard_token" {
-  description = "浏览器访问 dashboard API 的 token（.env 的 DASHBOARD_TOKEN）。为空时自动生成，用 scripts/deploy.sh output 查看。"
+  description = "浏览器访问 dashboard API 的 token（.env 的 DASHBOARD_TOKEN）。为空时自动生成，用 scripts/deploy.sh output --show-secrets 查看。"
   type        = string
   default     = ""
   sensitive   = true
@@ -52,6 +52,42 @@ variable "dashboard_token" {
   validation {
     condition     = var.dashboard_token == "" || can(regex("^[!-~]{16,}$", var.dashboard_token))
     error_message = "dashboard_token 必须为空或至少 16 个可见 ASCII 字符（不含空白）。"
+  }
+}
+
+variable "dashboard_auth_mode" {
+  description = "token (shared operator credential) or entra (single-tenant web application)."
+  type        = string
+  default     = "token"
+  validation {
+    condition     = contains(["token", "entra"], var.dashboard_auth_mode)
+    error_message = "DASHBOARD_AUTH_MODE must be token or entra."
+  }
+}
+
+variable "dashboard_entra_roles" {
+  description = "Entra user or group object IDs mapped to Dashboard application roles."
+  type        = map(string)
+  default     = {}
+  validation {
+    condition = var.dashboard_auth_mode == "token" ? length(var.dashboard_entra_roles) == 0 : (
+      contains(values(var.dashboard_entra_roles), "Administrator") && alltrue([
+        for principal, role in var.dashboard_entra_roles :
+        can(regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", principal)) &&
+        contains(["Viewer", "Operator", "Administrator"], role)
+      ])
+    )
+    error_message = "DASHBOARD_ENTRA_ROLES must be empty for token mode. Entra needs a GUID-to-role map with at least one Administrator."
+  }
+}
+
+variable "dashboard_build_control" {
+  description = "Let Entra administrators request a bounded build window using the in-cluster reaper."
+  type        = bool
+  default     = false
+  validation {
+    condition     = !var.dashboard_build_control || var.dashboard_auth_mode == "entra"
+    error_message = "Build controls require DASHBOARD_AUTH_MODE=entra."
   }
 }
 

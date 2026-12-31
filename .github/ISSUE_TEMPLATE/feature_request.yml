@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest an improvement to E2B on AKS
+title: "[Feature] "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the use case and the limitation you encountered. Omit private data.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would a successful result look like?
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Operational considerations
+      description: Include any cost, capacity, upgrade or permission constraints.

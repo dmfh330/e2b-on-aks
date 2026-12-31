@@ -15,7 +15,16 @@ curl -s http://127.0.0.1:8080/nodes -H "X-Admin-Token: $ADMIN" | jq '.[] | {id, 
 
 ## Deployment
 
-The deployment scripts print their messages in Chinese. The messages below are quoted as printed, with an English translation in parentheses.
+For optional features, see [setup and rollback](advanced.md). If Microsoft sign-in fails, verify the web callback, the managed identity's federated credential, the tenant and the user's application role. If **Build window** is unavailable, verify the Container Apps network path to AKS, the namespace assignment and the last reaper job. For a stale webhook, inspect `kubectl -n e2b get cronjob ops-monitor` and its recent jobs. Do not include credentials, directory IDs or the receiver URL in public reports.
+
+| Preflight or rollout issue | Action |
+|---|---|
+| `SERVICE_CIDR` or `fixedClusterIPs` error | Reserve offsets 200–202 and keep DNS separate. On upgrades, check the existing `vector`, `clickhouse` and `otel-collector` Service IPs before changing values. |
+| A node stays in `restoring` | Check the E2B `statusOwner`, the autoscaler logs and the node's scale-down protection. Allow the owning operator to release a manual standby. Leave protection in place while resolving Kubernetes write failures. |
+| A deployment stage exits nonzero | Stop there, resolve the error, then retry that stage. Old Terraform outputs may still describe a previous deployment. |
+| Credentials missing from terminal output | Defaults hide them. Retrieve only the named output needed in a private terminal. See [rotation](operations.md#secret-rotation). |
+
+Deployment prompts default to English. Run `E2B_LANG=zh scripts/deploy.sh check` for Chinese messages. Some Terraform and Helm diagnostics below include their original Chinese text.
 
 | Symptom | Cause | Resolution |
 |---|---|---|
@@ -35,7 +44,7 @@ The deployment scripts print their messages in Chinese. The messages below are q
 | platform reports `Unauthorized` / kubelogin errors | Not logged in with `az login`, or the deployer's AKS RBAC Cluster Admin role hasn't taken effect yet | Run `az login` again, wait a few minutes and retry |
 | Envoy's LoadBalancer Service stays `<pending>`, and the `Gateway` has `Programmed` = `False` (`AddressNotAssigned`) | The control plane identity has no permission on the RG of the public IP, the RG/IP name in the annotation is wrong, or the IP is still used by another Service. `412 PreconditionFailed` occasionally appears while node pools scale; the cloud controller retries automatically | `kubectl -n envoy-gateway-system describe svc -l gateway.envoyproxy.io/owning-gateway-name=e2b` to view events, `kubectl -n e2b describe gateway e2b` to view status |
 | db-migrator reports `role "postgres" does not exist` | The upstream migration runs `GRANT ... TO postgres`, and Azure Flexible doesn't have that role | The `ensure-postgres-role` init container in the chart creates a NOLOGIN `postgres` role; with an older chart, you need to run it manually once |
-| `deploy.sh` reports `缺少配置文件 .env` ("missing configuration file .env") or `XXX 未配置：.env 中缺少这一项` ("XXX is not configured: this item is missing from .env") | There is no `.env`, or it was copied from an older `.env.example` | `cp .env.example .env` and fill it in; with an existing `.env`, compare with `.env.example` and add the missing keys (write `""` for optional ones) |
+| `deploy.sh` reports `Missing .env` or a missing setting | There is no `.env`, or it was copied from an older `.env.example` | Copy `.env.example` only for a new deployment; for existing files add the missing keys (use `""` for optional values) |
 | `deploy.sh` reports `发现 N 个问题，部署未开始` ("found N problems, deployment not started") and lists several `✗` | Values in `.env` are invalid (format, overlapping CIDRs, node counts, restricted sizes, insufficient quota and so on); each line gives the variable name and reason | Fix `.env` as indicated, run `scripts/deploy.sh check` again, and deploy after it passes. Items listed under 「警告」 ("Warnings") don't block deployment |
 | `deploy.sh` reports `terraform/<module>/terraform.tfvars 会覆盖 .env 中的配置` ("... would override the configuration in .env") | tfvars left over from an old version would override the `.env` settings | Move the values into `.env`, then delete these files |
 | `deploy.sh` reports that the resource group already exists but is not in the bootstrap state | `RESOURCE_GROUP` has the same name as a resource group of someone else or another project, or `terraform/bootstrap/terraform.tfstate` was lost | Use a different resource group name; if it really belongs to this deployment, restore `terraform/bootstrap/terraform.tfstate` and `terraform/backend.hcl` from backup, see [Taking over from a new machine](backup.md#taking-over-from-a-new-machine) |

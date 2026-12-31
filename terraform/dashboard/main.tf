@@ -53,9 +53,15 @@ locals {
   tags = merge(var.tags, { "e2b-deployment" = var.name, "e2b-component" = "dashboard" }, local.required_tags)
 
   location        = local.infra.location
-  dashboard_token = var.dashboard_token != "" ? var.dashboard_token : random_password.dashboard_token.result
-  nat_egress_ip   = try(local.infra.nat_egress_ip, null)
-  pg_enabled      = var.dashboard_postgres_mode != "disabled" && var.postgres_connection_string != ""
+  dashboard_token = local.use_entra ? null : (var.dashboard_token != "" ? var.dashboard_token : random_password.dashboard_token.result)
+  auth_secret     = local.use_entra ? random_password.session[0].result : local.dashboard_token
+  auth_variables = local.use_entra ? {
+    DASHBOARD_ENTRA_TENANT_ID = local.infra.tenant_id
+    DASHBOARD_ENTRA_CLIENT_ID = azuread_application.dashboard[0].client_id
+    DASHBOARD_ORIGIN          = local.origin
+  } : {}
+  nat_egress_ip = try(local.infra.nat_egress_ip, null)
+  pg_enabled    = var.dashboard_postgres_mode != "disabled" && var.postgres_connection_string != ""
 
   # 镜像 tag = 构建输入的内容哈希：源码不变就不重新构建、不产生新 revision。
   app_dir = abspath("${path.module}/../../dashboard")
@@ -67,6 +73,19 @@ locals {
   )))
   app_hash = substr(sha1(join("", [for f in local.app_files : "${f}:${filesha1("${local.app_dir}/${f}")}"])), 0, 12)
   image    = "${azurerm_container_registry.main.login_server}/e2b-dashboard:${local.app_hash}"
+}
+
+# 仅修改 Container App 的 secret 不会更新正在运行的副本。给模板注入一个与密钥值
+# 无关的修订标识；指纹只参与 Terraform 的替换判断，不写进容器或镜像标签。
+resource "terraform_data" "secret_revision" {
+  triggers_replace = sensitive(sha256(jsonencode([
+    local.auth_secret,
+    local.platform.admin_token,
+    local.platform.team_api_key,
+    local.platform.clickhouse_dashboard_password,
+    local.pg_enabled ? var.postgres_connection_string : null,
+    var.dashboard_build_control ? local.infra.cluster_ca_certificate : null,
+  ])))
 }
 
 # ---- 镜像 ----
@@ -172,8 +191,8 @@ resource "azurerm_container_app" "dashboard" {
   }
 
   secret {
-    name  = "dashboard-token"
-    value = local.dashboard_token
+    name  = local.use_entra ? "dashboard-session" : "dashboard-token"
+    value = local.auth_secret
   }
   secret {
     name  = "e2b-admin-token"
@@ -186,6 +205,13 @@ resource "azurerm_container_app" "dashboard" {
   secret {
     name  = "clickhouse-password"
     value = local.platform.clickhouse_dashboard_password
+  }
+  dynamic "secret" {
+    for_each = var.dashboard_build_control ? [1] : []
+    content {
+      name  = "aks-ca"
+      value = local.infra.cluster_ca_certificate
+    }
   }
   # Container App secret 不允许空值：未配置 PostgreSQL 时不创建该 secret 和对应环境变量。
   dynamic "secret" {
@@ -228,8 +254,23 @@ resource "azurerm_container_app" "dashboard" {
       memory = "0.5Gi"
 
       env {
-        name        = "DASHBOARD_TOKEN"
-        secret_name = "dashboard-token"
+        name  = "CONFIG_REVISION"
+        value = terraform_data.secret_revision.id
+      }
+      env {
+        name  = "DASHBOARD_AUTH_MODE"
+        value = var.dashboard_auth_mode
+      }
+      env {
+        name        = local.use_entra ? "DASHBOARD_SESSION_KEY" : "DASHBOARD_TOKEN"
+        secret_name = local.use_entra ? "dashboard-session" : "dashboard-token"
+      }
+      dynamic "env" {
+        for_each = local.auth_variables
+        content {
+          name  = env.key
+          value = env.value
+        }
       }
       # 服务端经 VNet 调用 API（管理员令牌不走公网）；公网地址只用于页面展示和示例。
       env {
@@ -298,6 +339,24 @@ resource "azurerm_container_app" "dashboard" {
         name  = "AKS_CLUSTER_NAME"
         value = local.infra.cluster_name
       }
+      env {
+        name  = "DASHBOARD_BUILD_CONTROL"
+        value = tostring(var.dashboard_build_control)
+      }
+      dynamic "env" {
+        for_each = var.dashboard_build_control ? [1] : []
+        content {
+          name  = "AKS_SERVER"
+          value = local.infra.cluster_host
+        }
+      }
+      dynamic "env" {
+        for_each = var.dashboard_build_control ? [1] : []
+        content {
+          name        = "AKS_CA_B64"
+          secret_name = "aks-ca"
+        }
+      }
 
       # Probe every second while starting so a cold start (scale from zero) is served as soon as the app listens;
       # 30 failures still give the app 30 s to start. The defaults (10 s period, 3 readiness successes) added ~30 s.
@@ -324,11 +383,19 @@ resource "azurerm_container_app" "dashboard" {
 
   lifecycle {
     precondition {
+      condition     = !var.dashboard_build_control || try(local.platform.build_control_enabled, false)
+      error_message = "Deploy platform with the build window controller before enabling it in Dashboard."
+    }
+    precondition {
+      condition     = !local.use_entra || var.dashboard_token == ""
+      error_message = "Leave DASHBOARD_TOKEN empty for Entra sign-in."
+    }
+    precondition {
       condition     = !local.pg_enabled || var.dashboard_postgres_mode != "nat" || local.nat_egress_ip != null
       error_message = "infra 未提供 Dashboard 固定 NAT 出口。请验证 PostgreSQL 私网连接后选择 private，或设为 disabled。"
     }
   }
 
   # 拉取镜像依赖 AcrPull；镜像必须先构建好。
-  depends_on = [terraform_data.image, azurerm_role_assignment.acr_pull]
+  depends_on = [terraform_data.image, azurerm_role_assignment.acr_pull, azuread_app_role_assignment.dashboard, azuread_application_federated_identity_credential.dashboard]
 }

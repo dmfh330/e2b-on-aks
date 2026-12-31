@@ -3,7 +3,7 @@ layout: home
 hero:
   name: E2B on AKS
   text: Multi-node E2B sandboxes on Azure
-  tagline: Terraform deployment of the self-hosted E2B runtime on Azure Kubernetes Service. A community project, not an official Microsoft or E2B product.
+  tagline: Deploy Firecracker sandboxes on AKS with Terraform. Scale with demand and resume paused workloads on another host. Community project maintained independently of Microsoft and E2B.
   actions:
     - theme: brand
       text: Quickstart
@@ -11,6 +11,9 @@ hero:
     - theme: alt
       text: Architecture
       link: /architecture
+    - theme: alt
+      text: Tested versions
+      link: /release
 features:
   - title: Multi-node sandboxes
     details: Firecracker microVMs are scheduled across several AKS nodes, and the sandbox node pool scales automatically.
@@ -22,6 +25,6 @@ features:
     details: AKS, Azure Managed Redis, Blob Storage, Workload Identity and your own PostgreSQL.
     link: /deployment
   - title: Cost aware
-    details: Low-cost defaults with a documented estimate and ways to reduce it further.
+    details: Four-node baseline around $795/month before PostgreSQL and variable usage. Compare build windows and private endpoints.
     link: /cost
 ---

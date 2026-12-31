@@ -37,6 +37,11 @@ class InfraPlanTest(unittest.TestCase):
             resource['actions'] = ['create', 'delete']
             with self.assertRaises(ValueError):
                 review(self.plan)
+
+    def test_rezoning_an_existing_pool_is_blocked(self):
+        self.pool['after'] = {**self.pool['before'], 'zones': ['1', '2']}
+        with self.assertRaisesRegex(ValueError, 'AKS_AVAILABILITY_ZONES'):
+            review(self.plan)
             resource['actions'] = ['no-op']
 
     def test_staged_switch_and_rollback(self):
@@ -58,7 +63,7 @@ class InfraPlanTest(unittest.TestCase):
         self.pool['after']['temporary_name_for_rotation'] = 'orchtmp'
         self.assertEqual(len(review(self.plan)), 1)
         self.nat.update(actions=['delete'], after=None)
-        with self.assertRaisesRegex(ValueError, '不同维护窗口'):
+        with self.assertRaisesRegex(ValueError, 'separate windows|不同维护窗口'):
             review(self.plan)
 
     def test_retire_old_address_requires_confirmation(self):
@@ -69,7 +74,7 @@ class InfraPlanTest(unittest.TestCase):
         for address in ('azurerm_storage_account.main', 'azurerm_storage_container.templates'):
             resource = self.change(address, {})
             resource['actions'] = ['delete', 'create']
-            with self.assertRaisesRegex(ValueError, '模板和快照'):
+            with self.assertRaisesRegex(ValueError, 'templates and snapshots|模板和快照'):
                 review(self.plan)
             resource['actions'] = ['update']
         self.assertEqual(review(self.plan), [])

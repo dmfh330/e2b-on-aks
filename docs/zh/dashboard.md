@@ -6,24 +6,51 @@
 
 | 页面 | 内容 | 操作 |
 |---|---|---|
-| Overview（概览） | API 健康、节点数、运行中/已暂停沙箱数、模板数，以及沙箱在各 orchestrator 节点上的分布 | — |
+| Overview（概览） | API 健康、就绪节点、估算沙箱内存余量、运行中/已暂停沙箱数、模板数、各节点负载及最近一小时团队并发和启动速率 | — |
 | Quickstart（快速上手） | 用 curl、E2B CLI、Python SDK、JavaScript SDK 调用本部署的示例：先给出环境变量（API URL、域名，无域名模式另有 `E2B_SANDBOX_URL`，按当前部署自动填写；API key 是占位符），再按创建、列出、查询、延长超时、读写文件、暂停/恢复、销毁等步骤分标签页列出代码。右上角可切换模板（默认 `base`），示例中的模板名随之替换。代码块带语法高亮（随亮色/暗色主题切换），可一键复制，见下文 [Quickstart 页面](#quickstart-页面) | 只读 |
 | Sandboxes（沙箱） | 全部运行中与已暂停的沙箱。**Source template** 列显示来源模板名称和 ID，可按任一项搜索；无法解析名称时仍显示 ID。列表还显示所在节点、规格、启动/到期时间，并分别高亮疑似挖矿和疑似公网扫描。点击 Sandbox ID 查看触发依据。 | 暂停、终止 |
 | Sandbox detail（沙箱详情） | 状态、模板、所在节点、envd 版本、启动/到期时间、磁盘大小、metadata；**Abuse monitoring** 展示挖矿和公网扫描的独立判定与证据；CPU、内存（Used / Cache，Total 为虚线参考线）、磁盘三张时序图（沙箱整个生命周期）；宿主机侧的磁盘读写吞吐（Disk throughput）、磁盘请求数（Disk operations）与网络吞吐（Network throughput）三张时序图；沙箱日志（按级别筛选、关键字搜索、向前翻页，运行中每 10 秒刷新）。见下文 [Observability 页面](#observability-页面与沙箱详情页) | 只读 |
 | Observability（可观测性） | Overview、Sandboxes、Lifecycle、Host、Services、Logs、Network、Egress review、Storage。查看沙箱与服务遥测，按目的地和投诉时间追溯出站审计；筛选条件保存在 URL 中。见下文 [Observability 页面](#observability-页面与沙箱详情页) | 只读 |
-| Nodes（节点） | API 发现的 orchestrator 节点：状态、版本、沙箱数、创建成功/失败、CPU/内存/hugepages | 设为 ready / standby / draining |
+| Nodes（节点） | orchestrator 状态、standby 持有者、未完成工作、版本、创建计数及资源使用情况 | 没有 standby 持有者的节点可设为 ready / standby / draining |
 | Templates（模板） | 团队可用的模板、构建状态、规格、启动次数 | — |
 | Azure Resources（Azure 资源） | AKS 集群与各节点池（规格、节点数、自动伸缩范围、电源状态），资源组内全部资源：按资源类型分组筛选（默认「All」），每种类型显示 Azure 官方图标，资源名后的外链图标在新窗口打开该资源的 Azure 门户页面 | — |
 | Database（数据库） | 侧边栏「Database」菜单组按 schema 列出 E2B PostgreSQL 中的全部表和视图；「All tables」页显示每个表的类型、列数、行数和注释。点开表后有 Data（数据）和 Structure（结构）两个标签页，见下文 [Database 页面](#database-页面) | 只读：搜索、筛选、排序、翻页、查看行详情 |
 
 数据默认每 10 秒自动刷新（运行中的沙箱详情指标 5 秒、模板 30 秒、Azure 资源 60 秒；数据库表数据不自动刷新，表列表 30 秒）。界面文字全部为英文（见根目录 `AGENTS.md` 的语言要求）。
 
+## 界面预览
+
+以下截图使用[本地截图脚本](../../scripts/capture-dashboard.py)中的模拟数据。实际测量结果请看[实测报告](reports/README.md)。
+
+![Overview 展示两台就绪主机、剩余沙箱内存及最近一小时负载](/screens/overview.png)
+
+<details>
+<summary>Nodes、Sandboxes、Observability 和 Sandbox detail</summary>
+
+![Orchestrator 和可用大页](/screens/nodes.png)
+
+![Sandboxes 和 Abuse monitoring](/screens/sandboxes.png)
+
+![团队活动与沙箱指标](/screens/observability.png)
+
+![沙箱资源使用历史](/screens/detail.png)
+
+![Entra 管理员的构建窗口](/screens/build-window.png)
+
+</details>
+
+### 如何看沙箱容量
+
+**Est. headroom** 汇总所有 `ready` 节点的剩余大页容量。每个节点从总容量中扣除已分配沙箱内存与已使用加已预定大页内存两者的较大值。下方标注单台节点的最大剩余量，因为单个沙箱要能放进一台主机。样本不完整时显示 **Unknown**。估算未计 CPU、团队并发和调度限制，覆盖 E2B 发现的所有节点，包括临时池。
+
+就绪节点少于两台或没有就绪节点可容纳 512 MiB 时，Overview 会显示实时提示。另行配置的 Azure Monitor 告警见[运维手册](operations.md#告警)。团队图表每 30 秒刷新，容量表每 10 秒刷新。**Nodes** 禁止直接修改有持有者的 standby 节点。服务端写入前会再次核对，遇到冲突返回 HTTP 409。请等待发起维护的控制器或操作者解除该状态。
+
 ## 架构
 
 ```
 浏览器 ──HTTPS──► Azure Container Apps（Next.js，公网 ingress）
-  │  Authorization: Bearer <DASHBOARD_TOKEN>        │
-  │                                                 ├─ src/proxy.ts：校验 /api/* 的 token
+  │  共享令牌或 Entra 会话                           │
+  │                                                 ├─ Proxy 和路由层权限校验
   │                                                 ├─ E2B API（经 VNet 内部 LB；X-Admin-Token：/nodes…；X-API-Key：/v2/sandboxes…）
   │                                                 ├─ Azure Resource Manager（托管身份，资源组 Reader）
   │                                                 ├─ E2B PostgreSQL（只读会话，Database 页面）
@@ -32,28 +59,32 @@
 
 - **前后端同一个 Next.js 应用**（App Router），代码在 `dashboard/`。依赖管理和运行用 **Bun**，UI 用 **shadcn/ui**（base-nova 风格，基于 Base UI）+ Tailwind CSS 4。
 - **BFF 模式**：浏览器只访问同源的 `/api/*`，由服务端再去调用 E2B API 和 Azure ARM。E2B 管理员令牌、团队 API key、Azure 凭据只存在于服务端（Container App secret 和托管身份），不会下发到浏览器。
-- **管理操作只使用 E2B 公开 API**，不修改 E2B 代码，也不直接访问集群。Database 页面直连 E2B 的 PostgreSQL，但**只读**（见下文），不会写库。
+- 沙箱和节点管理使用 E2B 公开 API。可选的 **Build window** 只通过 AKS API 访问专用命名空间中的 ConfigMap。Database 仅管理员可访问，数据库浏览为只读。
 
 ### 鉴权
 
-整个 dashboard 用**一个 token**（`DASHBOARD_TOKEN`）鉴权：
+两种模式互斥。[Microsoft Entra 登录](advanced.md#microsoft-entra-登录)支持 Viewer、Operator 和 Administrator 角色，使用服务端签发的会话 Cookie。启用 Entra 后关闭共享令牌入口。写操作检查配置的 HTTPS 来源。服务端通过 API 路由包装函数在访问数据前复核身份与角色。
+
+默认**共享令牌模式**（`DASHBOARD_AUTH_MODE=token`）下，持有 `DASHBOARD_TOKEN` 的用户拥有已开启功能的 Administrator 权限。构建控制需要 Entra。
 
 1. 打开 dashboard 时进入 `/login`，输入 token。前端先用它请求 `/api/session` 验证，通过后存入浏览器 localStorage。
 2. 之后前端每个 API 请求都由 `src/lib/client/api.ts` 统一加上 `Authorization: Bearer <token>`。
-3. 服务端 `src/proxy.ts`（Next.js 16 的 middleware）拦截所有 `/api/*`，用常数时间比较校验 token。只有 `/api/healthz`（探针）不需要 token。
+3. 服务端 `src/proxy.ts` 使用常数时间比较校验共享令牌。只有 `/api/healthz` 和 `/api/auth-mode` 两个 API 路由公开。
 4. 收到 401 时前端会清掉 token 并回到登录页；侧边栏「Sign out」也会清掉 token。
 5. 同一来源 IP 在 5 分钟内提交 20 次错误 token 后返回 429。失败登录和写操作（暂停、终止、节点状态）以 JSON 行写入日志（`audit` 字段，含来源 IP 和路径，不含 token），在 Log Analytics 中查询。计数在内存中，应用缩零或重启后清空。
 
 所有响应带 CSP、HSTS、`X-Frame-Options: DENY`、`nosniff` 和 `Referrer-Policy` 头（`next.config.ts`）。页面引用外部来源的资源需要同步修改 CSP。
 
-页面本身（HTML/JS）是静态资源，不含任何数据；所有数据都要经过带 token 的 `/api/*` 获取。
+页面本身不含部署数据。浏览器通过已认证的 `/api/*` 请求获取数据。Entra 登录使用 `/auth/sign-in` 和 `/auth/callback`。
 
 ### API
 
 | 方法 | 路径 | 上游调用 |
 |---|---|---|
 | GET | `/api/healthz` | —（无需 token） |
-| GET | `/api/session` | —（验证 token，204） |
+| GET | `/api/auth-mode` | 返回配置的登录方式，不含凭据 |
+| GET / DELETE | `/api/session` | 验证身份（204），加 `?details=1` 返回角色与模式，或清除本地会话 |
+| GET / POST | `/api/build-window` | 读取控制器报告；Entra 管理员可以使用资源版本提交限时请求。见[构建窗口](advanced.md#构建窗口)。 |
 | GET | `/api/overview` | `GET /health`、`/nodes`、`/v2/sandboxes`、`/v2/templates` |
 | GET | `/api/sandboxes` | `GET /v2/sandboxes?state=running,paused`（翻页）+ 每个节点的 `GET /nodes/{id}/sandboxes` 标注所在节点（每个节点的结果缓存 15 秒，模板别名缓存 30 秒）；附上 `miningAssessment` 和 `scanAssessment` |
 | POST | `/api/sandboxes/{id}/pause` | `POST /sandboxes/{id}/pause` |
@@ -219,7 +250,8 @@ dashboard 是 `scripts/deploy.sh` 的第 4 个阶段，`scripts/deploy.sh`（all
 
 ```bash
 scripts/deploy.sh dashboard   # 需要 infra、platform 已部署
-scripts/deploy.sh output      # 打印 dashboard 地址和登录 token
+scripts/deploy.sh output      # 打印 Dashboard 地址
+terraform -chdir=terraform/dashboard output -raw dashboard_token  # 令牌模式，仅在可信终端查看
 ```
 
 `terraform/dashboard` 读取 infra、platform 的远程 state（资源组、区域、AKS 名称、E2B API 地址、管理员令牌、团队 API key），以及 `.env` 的 `PG_CONNECTION`（`scripts/deploy.sh` 通过 `TF_VAR_postgres_connection_string` 传入），创建：
@@ -245,12 +277,14 @@ Bun 1.5 的 AOT 编译（`bun compile`）目前不采用。2026-12-20 实测，A
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `DASHBOARD_TOKEN` | `""` | 登录 token。留空则由 Terraform 生成 40 位随机串（`scripts/deploy.sh output` 查看）；自定义时至少 16 个可见 ASCII 字符 |
+| `DASHBOARD_AUTH_MODE` / `DASHBOARD_ENTRA_ROLES` | `token` / `""` | 设为 `entra` 并提供 GUID 到角色的 JSON 映射以启用单租户登录。见[目录权限与回退](advanced.md#microsoft-entra-登录)。 |
+| `DASHBOARD_TOKEN` | `""` | 令牌模式下留空则由 Terraform 生成 40 位随机串；自定义时至少 16 个可见 ASCII 字符。使用 Entra 时必须留空。 |
+| `DASHBOARD_BUILD_CONTROL` | `false` | 可选，需启用 Entra 和集群内回收任务。启动或延长构建窗口可能产生计算费用。 |
 | `DASHBOARD_MIN_REPLICAS` | `0` | 无 HTTP 请求时允许缩到零；设为 `1` 保持常驻 |
 | `DASHBOARD_POSTGRES_MODE` | `nat` | `nat` 依赖固定 NAT 出口；`private` 表示已验证私有访问；`disabled` 关闭 Database 直连。此项不创建数据库私有终结点 |
 | `DASHBOARD_ALLOWED_IP_RANGES` | `""` | 逗号分隔的公网 IPv4 CIDR，设置后只有这些来源能访问（Container Apps ingress IP 限制）。留空表示不限制来源，仍需 token |
 
-修改后执行 `scripts/deploy.sh dashboard` 生效。
+修改后执行 `scripts/deploy.sh dashboard` 生效。注入的密钥变更时，`terraform_data.secret_revision` 会更新容器模板中的 `CONFIG_REVISION` 标识，标识不含密钥。即使镜像不变也会发布新修订。见[密钥轮换](operations.md#密钥轮换)。
 
 Container App 最多运行 1 个副本，通过 [Container Apps 默认 HTTP 伸缩规则](https://learn.microsoft.com/azure/container-apps/scale-app)按请求唤醒。旧 `.env` 未设置时也默认缩零，下次部署后首次访问可能冷启动，进程内短期缓存会重建。需要避免冷启动时设为 `1`。浏览器持续刷新或外部探活会延长活跃时间。验收时关闭页面和外部轮询，等副本降至 0，再请求 `/api/healthz` 验证唤醒并登录查询沙箱；缩零不影响 AKS 节点采集。
 
@@ -278,7 +312,10 @@ Container App 使用 0.25 vCPU / 0.5 GiB（Consumption 允许的最小组合）�
 
 | 变量 | 来源 |
 |---|---|
-| `DASHBOARD_TOKEN` | secret `dashboard-token` |
+| `DASHBOARD_TOKEN` | 仅令牌模式使用 secret `dashboard-token` |
+| `DASHBOARD_AUTH_MODE`、`DASHBOARD_BUILD_CONTROL` | Terraform 功能设置 |
+| `DASHBOARD_ENTRA_TENANT_ID`、`DASHBOARD_ENTRA_CLIENT_ID`、`DASHBOARD_ORIGIN`、`DASHBOARD_SESSION_KEY` | 仅 Entra 模式：AKS 租户、托管应用注册、规范 HTTPS 来源和会话密钥 Secret |
+| `AKS_SERVER`、`AKS_CA_B64` | 仅启用构建控制时注入：托管身份客户端使用的集群地址和 CA |
 | `E2B_API_URL` | platform 输出 `api_internal_url`：API 的内部负载均衡器，服务端调用走 VNet |
 | `E2B_PUBLIC_API_URL`、`E2B_DOMAIN` | platform 输出 `api_url`、`domain`，页面展示和示例代码使用 |
 | `E2B_SANDBOX_URL` | platform 输出 `sandbox_url`，只在无域名模式下注入，Quickstart 页面生成示例时使用 |
@@ -409,4 +446,4 @@ dashboard/
 | Observability 报 `ClickHouse: ... Authentication failed` | ClickHouse Pod 没有加载新的用户配置：`kubectl -n e2b rollout restart statefulset/clickhouse` |
 | Services 标签页为空 | `kubectl -n e2b logs deploy/otel-collector` 检查 `clickhouse/otel` exporter 是否报错；服务指标约每分钟上报一次，刚部署时需等几分钟 |
 | Azure 资源页报 403 | 刚部署时 Reader 角色可能还在生效中（几分钟） |
-| 登录总是提示 `Invalid token` | 用 `scripts/deploy.sh output` 查看当前 token；修改 `.env` 后要重跑 `scripts/deploy.sh dashboard` |
+| 登录总是提示 `Invalid token` | 在可信终端读取具名输出 `dashboard_token`；修改 `.env` 后重新运行 `scripts/deploy.sh dashboard`，核对新修订已就绪。 |

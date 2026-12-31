@@ -37,6 +37,7 @@ resource "azurerm_role_assignment" "aks_kubelet_operator" {
 locals {
   orchestrator_role = "orchestrator"
   builder_role      = "builder"
+  pool_zones        = length(var.aks_availability_zones) == 0 ? null : sort(var.aks_availability_zones)
 }
 
 resource "azurerm_kubernetes_cluster" "main" {
@@ -101,6 +102,7 @@ resource "azurerm_kubernetes_cluster" "main" {
   default_node_pool {
     name                         = "system"
     vm_size                      = var.system_pool.vm_size
+    zones                        = local.pool_zones
     os_sku                       = "Ubuntu2404"
     vnet_subnet_id               = azurerm_subnet.system.id
     auto_scaling_enabled         = true
@@ -174,6 +176,7 @@ resource "azurerm_kubernetes_cluster_node_pool" "orchestrator" {
   name                  = "orch"
   kubernetes_cluster_id = azurerm_kubernetes_cluster.main.id
   vm_size               = var.orchestrator_pool.vm_size
+  zones                 = local.pool_zones
   os_sku                = "Ubuntu2404"
   vnet_subnet_id        = azurerm_subnet.sandbox.id
   auto_scaling_enabled  = true
@@ -202,6 +205,7 @@ resource "azurerm_kubernetes_cluster_node_pool" "builder" {
   name                  = "build"
   kubernetes_cluster_id = azurerm_kubernetes_cluster.main.id
   vm_size               = var.builder_pool.vm_size
+  zones                 = local.pool_zones
   os_sku                = "Ubuntu2404"
   vnet_subnet_id        = azurerm_subnet.sandbox.id
   auto_scaling_enabled  = true

@@ -12,7 +12,7 @@
 ENV_KEYS=(
   AZURE_SUBSCRIPTION_ID AZURE_LOCATION RESOURCE_GROUP NAME_PREFIX
   DOMAIN ACME_EMAIL ACME_SERVER
-  KUBERNETES_VERSION AKS_SKU_TIER AKS_CILIUM_ENABLED API_SERVER_AUTHORIZED_IP_RANGES ADMIN_GROUP_OBJECT_IDS
+  KUBERNETES_VERSION AKS_SKU_TIER AKS_CILIUM_ENABLED AKS_AVAILABILITY_ZONES API_SERVER_AUTHORIZED_IP_RANGES ADMIN_GROUP_OBJECT_IDS
   SYSTEM_POOL_VM_SIZE SYSTEM_POOL_MIN_COUNT SYSTEM_POOL_MAX_COUNT
   ORCH_POOL_VM_SIZE ORCH_POOL_MIN_COUNT ORCH_POOL_MAX_COUNT ORCH_POOL_ROTATION_ENABLED
   ORCH_AUTOSCALE_ENABLED ORCH_AUTOSCALE_HEADROOM_GIB ORCH_AUTOSCALE_SCALE_DOWN_DELAY_MINUTES ORCH_AUTOSCALE_DRAIN_TIMEOUT_MINUTES
@@ -24,7 +24,8 @@ ENV_KEYS=(
   STATE_PE_SUBNET_ID STATE_PE_LOCATION STATE_PE_DNS_ZONE_ID
   PG_CONNECTION POSTGRES_SERVER_ID
   DASHBOARD_TOKEN DASHBOARD_ALLOWED_IP_RANGES DASHBOARD_MIN_REPLICAS
-  ALERT_EMAIL EXTRA_TAGS E2B_VALUES
+  DASHBOARD_AUTH_MODE DASHBOARD_ENTRA_ROLES DASHBOARD_BUILD_CONTROL
+  ALERT_EMAIL OPS_ALERT_WEBHOOK_URL EXTRA_TAGS E2B_VALUES
 )
 
 # 必须为非空的变量。
@@ -52,21 +53,25 @@ tf_init() {
 
 ENV_ERRORS=()
 ENV_WARNINGS=()
-err() { ENV_ERRORS+=("$*"); }
-warn() { ENV_WARNINGS+=("$*"); }
+# CLI language is a caller preference, independent of deployment settings.
+msg() {
+  if [[ ${E2B_LANG:-en} == zh* ]]; then printf '%s\n' "${2-$1}"; else printf '%s\n' "$1"; fi
+}
+err() { ENV_ERRORS+=("$(msg "$@")"); }
+warn() { ENV_WARNINGS+=("$(msg "$@")"); }
 
 # 打印收集到的问题；有错误时退出。
 report_env() {
   local title="$1" i
   if [ ${#ENV_WARNINGS[@]} -gt 0 ]; then
-    echo "[$title] 警告：" >&2
+    msg "[$title] Warnings:" "[$title] 警告：" >&2
     for i in "${ENV_WARNINGS[@]}"; do echo "  - $i" >&2; done
   fi
   if [ ${#ENV_ERRORS[@]} -gt 0 ]; then
-    echo "[$title] 发现 ${#ENV_ERRORS[@]} 个问题，部署未开始：" >&2
+    msg "[$title] ${#ENV_ERRORS[@]} error(s). Deployment has not started:" "[$title] 发现 ${#ENV_ERRORS[@]} 个问题，部署未开始：" >&2
     for i in "${ENV_ERRORS[@]}"; do echo "  ✗ $i" >&2; done
     echo >&2
-    echo "请先修改 $ROOT/.env（各变量的说明与默认值见 .env.example），然后重新运行。" >&2
+    msg 'Check prerequisites and .env against .env.example before retrying.' '请核对前置条件和 .env（各变量的说明与默认值见 .env.example），然后重新运行。' >&2
     exit 1
   fi
   ENV_WARNINGS=()
@@ -74,7 +79,7 @@ report_env() {
 
 load_env() {
   if [ ! -f "$ROOT/.env" ]; then
-    echo "缺少配置文件 $ROOT/.env。请先执行 cp .env.example .env 并按说明填写，然后重新运行。" >&2
+    msg 'Missing .env. Run cp .env.example .env and fill in the required values.' '缺少配置文件 .env。请先执行 cp .env.example .env 并按说明填写，然后重新运行。' >&2
     exit 1
   fi
   # 记录已在环境变量中设置的值，source .env 后恢复，使环境变量优先。
@@ -88,12 +93,17 @@ load_env() {
   set +a
   # 兼容旧 .env，不自动切换出口或启用节点池轮换。
   AKS_CILIUM_ENABLED=${AKS_CILIUM_ENABLED-false}
+  export AKS_AVAILABILITY_ZONES=${AKS_AVAILABILITY_ZONES-}
   AKS_OUTBOUND_TYPE=${AKS_OUTBOUND_TYPE-userAssignedNATGateway}
   AKS_LB_OUTBOUND_PORTS=${AKS_LB_OUTBOUND_PORTS-4096}
   EGRESS_MIGRATION=${EGRESS_MIGRATION-false}
   ORCH_POOL_ROTATION_ENABLED=${ORCH_POOL_ROTATION_ENABLED-false}
   DASHBOARD_POSTGRES_MODE=${DASHBOARD_POSTGRES_MODE-nat}
   DASHBOARD_MIN_REPLICAS=${DASHBOARD_MIN_REPLICAS-0}
+  export DASHBOARD_AUTH_MODE=${DASHBOARD_AUTH_MODE-token}
+  export DASHBOARD_ENTRA_ROLES=${DASHBOARD_ENTRA_ROLES-}
+  DASHBOARD_BUILD_CONTROL=${DASHBOARD_BUILD_CONTROL-false}
+  OPS_ALERT_WEBHOOK_URL=${OPS_ALERT_WEBHOOK_URL-}
   BUILD_POOL_AUTO_STOP_MINUTES=${BUILD_POOL_AUTO_STOP_MINUTES-0}
   POSTGRES_SERVER_ID=${POSTGRES_SERVER_ID-}
   ALERT_EMAIL=${ALERT_EMAIL-}
@@ -116,101 +126,97 @@ validate_env() {
   local k
   for k in "${ENV_KEYS[@]}"; do
     if [ -z "${!k+x}" ]; then
-      err "$k 未配置：.env 中缺少这一项（可以为空的变量也要写出来，例如 $k=\"\"），请参考 .env.example 添加"
+      err "Missing $k in .env. Add it from .env.example, even if the value is empty." "$k 未配置：.env 中缺少这一项，请参考 .env.example 添加。"
     fi
   done
   for k in "${ENV_REQUIRED[@]}"; do
-    if [ -n "${!k+x}" ] && [ -z "${!k}" ]; then err "$k 不能为空"; fi
+    if [ -n "${!k+x}" ] && [ -z "${!k}" ]; then err "$k is required" "$k 不能为空"; fi
   done
   for k in "${ENV_KEYS[@]}"; do
-    if [[ "${!k:-}" == *"<"*">"* ]]; then err "$k 仍是示例占位值（${!k}），请替换为实际值"; fi
+    if [[ "${!k:-}" == *"<"*">"* ]]; then err "$k still contains a placeholder" "$k 仍是示例占位值，请替换为实际值"; fi
   done
   # 缺项时后续检查没有意义，先报告。
-  report_env ".env 检查"
+  report_env .env
 
-  is_uuid "$AZURE_SUBSCRIPTION_ID" || err "AZURE_SUBSCRIPTION_ID 必须是订阅 ID（GUID），当前为 '$AZURE_SUBSCRIPTION_ID'"
-  [[ "$AZURE_LOCATION" =~ ^[a-z0-9]+$ ]] || err "AZURE_LOCATION 必须是区域的短名称（例如 eastus2，可用 az account list-locations -o table 查看），当前为 '$AZURE_LOCATION'"
-  [ -z "$REDIS_LOCATION" ] || [[ "$REDIS_LOCATION" =~ ^[a-z0-9]+$ ]] || err "REDIS_LOCATION 必须为空或区域短名称，当前为 '$REDIS_LOCATION'"
+  is_uuid "$AZURE_SUBSCRIPTION_ID" || err 'AZURE_SUBSCRIPTION_ID must be a GUID' 'AZURE_SUBSCRIPTION_ID 必须是订阅 ID（GUID）'
+  [[ "$AZURE_LOCATION" =~ ^[a-z0-9]+$ ]] || err 'Use a region name such as eastus2 for AZURE_LOCATION' 'AZURE_LOCATION 必须是区域的短名称（例如 eastus2）'
+  [ -z "$REDIS_LOCATION" ] || [[ "$REDIS_LOCATION" =~ ^[a-z0-9]+$ ]] || err 'Use a region name or leave REDIS_LOCATION empty' 'REDIS_LOCATION 必须为空或区域短名称'
 
   if ! [[ "$RESOURCE_GROUP" =~ ^[-A-Za-z0-9_.()]{1,80}$ ]] || [[ "$RESOURCE_GROUP" == *. ]]; then
-    err "RESOURCE_GROUP 只能包含字母、数字、-_.()，长度 1-80，且不能以 . 结尾，当前为 '$RESOURCE_GROUP'"
+    err 'RESOURCE_GROUP: use 1–80 letters, digits or -_.() with no trailing period' 'RESOURCE_GROUP 只能包含字母、数字、-_.()，长度 1-80，且不能以 . 结尾'
   fi
-  [[ "$NAME_PREFIX" =~ ^[a-z][a-z0-9]{2,11}$ ]] || err "NAME_PREFIX 必须是 3-12 个小写字母或数字并以字母开头（用于存储账号等全局唯一名称），当前为 '$NAME_PREFIX'"
+  [[ "$NAME_PREFIX" =~ ^[a-z][a-z0-9]{2,11}$ ]] || err 'NAME_PREFIX: 3–12 lowercase letters or digits, starting with a letter' 'NAME_PREFIX 必须是 3-12 个小写字母或数字并以字母开头'
 
   if [ -n "$DOMAIN" ] && ! [[ "$DOMAIN" =~ ^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]; then
-    err "DOMAIN 必须为空（使用 sslip.io + HTTP）或小写域名（例如 e2b.example.com），当前为 '$DOMAIN'"
+    err 'Use a lowercase DOMAIN such as e2b.example.com or leave it empty' 'DOMAIN 必须为空或小写域名（例如 e2b.example.com）'
   fi
   if [ -n "$ACME_EMAIL" ] && ! [[ "$ACME_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
-    err "ACME_EMAIL 必须为空或合法邮箱，当前为 '$ACME_EMAIL'"
+    err 'ACME_EMAIL must be empty or a valid email address' 'ACME_EMAIL 必须为空或合法邮箱'
   fi
   if [ -n "$ALERT_EMAIL" ] && ! [[ "$ALERT_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
-    err "ALERT_EMAIL 必须为空（不创建告警）或合法邮箱，当前为 '$ALERT_EMAIL'"
+    err 'ALERT_EMAIL must be empty or a valid email address' 'ALERT_EMAIL 必须为空（不创建告警）或合法邮箱'
   fi
-  [[ "$ACME_SERVER" =~ ^https://[^[:space:]]+$ ]] || err "ACME_SERVER 必须是 https:// 开头的 ACME 目录地址，当前为 '$ACME_SERVER'"
-  [[ "$KUBERNETES_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || err "KUBERNETES_VERSION 必须形如 1.37，当前为 '$KUBERNETES_VERSION'"
+  [[ "$ACME_SERVER" =~ ^https://[^[:space:]]+$ ]] || err 'ACME_SERVER must be an HTTPS directory URL' 'ACME_SERVER 必须是 https:// 开头的 ACME 目录地址'
+  [[ "$KUBERNETES_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || err 'Use a KUBERNETES_VERSION such as 1.37' 'KUBERNETES_VERSION 必须形如 1.37'
 
   local x
   while IFS= read -r x; do
-    is_uuid "$x" || err "ADMIN_GROUP_OBJECT_IDS 中的 '$x' 不是 Entra 组 object ID（GUID）"
+    is_uuid "$x" || err 'ADMIN_GROUP_OBJECT_IDS must contain Entra group GUIDs' 'ADMIN_GROUP_OBJECT_IDS 必须填写 Entra 组 object ID（GUID）'
   done < <(split_list "$ADMIN_GROUP_OBJECT_IDS")
 
   local pool vm min max
   for pool in SYSTEM ORCH BUILD; do
     vm="${pool}_POOL_VM_SIZE"; min="${pool}_POOL_MIN_COUNT"; max="${pool}_POOL_MAX_COUNT"
-    [[ "${!vm}" =~ ^Standard_[A-Za-z0-9_]+$ ]] || err "$vm 必须是 VM 规格名（例如 Standard_D8ds_v6），当前为 '${!vm}'"
+    [[ "${!vm}" =~ ^Standard_[A-Za-z0-9_]+$ ]] || err "$vm must be a VM size such as Standard_D8ds_v6" "$vm 必须是 VM 规格名（例如 Standard_D8ds_v6）"
     if ! is_int "${!min}" || ! is_int "${!max}"; then
-      err "$min、$max 必须是非负整数，当前为 '${!min}'、'${!max}'"
+      err "$min and $max must be non-negative integers" "$min、$max 必须是非负整数"
     elif [ "${!min}" -gt "${!max}" ]; then
-      err "$min（${!min}）不能大于 $max（${!max}）"
+      err "$min must not exceed $max" "$min（${!min}）不能大于 $max（${!max}）"
     elif [ "${!max}" -lt 1 ]; then
-      err "$max 至少为 1"
+      err "$max must be at least 1" "$max 至少为 1"
     fi
   done
-  if is_int "$SYSTEM_POOL_MIN_COUNT" && [ "$SYSTEM_POOL_MIN_COUNT" -lt 1 ]; then err "SYSTEM_POOL_MIN_COUNT 至少为 1（系统节点池不能缩到 0）"; fi
-  if is_int "$ORCH_POOL_MIN_COUNT" && [ "$ORCH_POOL_MIN_COUNT" -lt 2 ]; then err "ORCH_POOL_MIN_COUNT 至少为 2：本方案要求沙箱多节点运行"; fi
-  is_bool "$ORCH_AUTOSCALE_ENABLED" || err "ORCH_AUTOSCALE_ENABLED 必须是 true 或 false，当前为 '$ORCH_AUTOSCALE_ENABLED'"
-  local k
-  for k in ORCH_AUTOSCALE_HEADROOM_GIB ORCH_AUTOSCALE_SCALE_DOWN_DELAY_MINUTES ORCH_AUTOSCALE_DRAIN_TIMEOUT_MINUTES; do
-    if ! is_int "${!k}" || [ "${!k}" -lt 1 ]; then err "$k 必须是不小于 1 的整数，当前为 '${!k}'"; fi
+  if is_int "$SYSTEM_POOL_MIN_COUNT" && [ "$SYSTEM_POOL_MIN_COUNT" -lt 1 ]; then err 'SYSTEM_POOL_MIN_COUNT must be at least 1' 'SYSTEM_POOL_MIN_COUNT 至少为 1'; fi
+  if is_int "$ORCH_POOL_MIN_COUNT" && [ "$ORCH_POOL_MIN_COUNT" -lt 2 ]; then err 'ORCH_POOL_MIN_COUNT must be at least 2 for multi-node sandboxes' 'ORCH_POOL_MIN_COUNT 至少为 2：本方案要求沙箱多节点运行'; fi
+  for k in ORCH_AUTOSCALE_ENABLED AKS_CILIUM_ENABLED ORCH_POOL_ROTATION_ENABLED EGRESS_MIGRATION REDIS_HIGH_AVAILABILITY STORAGE_PUBLIC_NETWORK_ACCESS DASHBOARD_BUILD_CONTROL; do
+    is_bool "${!k}" || err "$k must be true or false" "$k 必须是 true 或 false"
   done
-  if is_int "$BUILD_POOL_MIN_COUNT" && [ "$BUILD_POOL_MIN_COUNT" -lt 1 ]; then err "BUILD_POOL_MIN_COUNT 至少为 1：首次部署要构建 base 模板"; fi
+  for k in ORCH_AUTOSCALE_HEADROOM_GIB ORCH_AUTOSCALE_SCALE_DOWN_DELAY_MINUTES ORCH_AUTOSCALE_DRAIN_TIMEOUT_MINUTES; do
+    if ! is_int "${!k}" || [ "${!k}" -lt 1 ]; then err "$k must be a positive integer" "$k 必须是不小于 1 的整数"; fi
+  done
+  if is_int "$BUILD_POOL_MIN_COUNT" && [ "$BUILD_POOL_MIN_COUNT" -lt 1 ]; then err 'BUILD_POOL_MIN_COUNT must be at least 1 to build base' 'BUILD_POOL_MIN_COUNT 至少为 1：首次部署要构建 base 模板'; fi
   if ! is_int "$BUILD_POOL_AUTO_STOP_MINUTES" || { [ "$BUILD_POOL_AUTO_STOP_MINUTES" -ne 0 ] && [ "$BUILD_POOL_AUTO_STOP_MINUTES" -lt 15 ]; }; then
-    err "BUILD_POOL_AUTO_STOP_MINUTES 必须为 0（不自动停池）或不小于 15 的整数，当前为 '$BUILD_POOL_AUTO_STOP_MINUTES'"
+    err 'BUILD_POOL_AUTO_STOP_MINUTES must be 0 or an integer of at least 15' 'BUILD_POOL_AUTO_STOP_MINUTES 必须为 0 或不小于 15 的整数'
   fi
 
-  [[ "$AKS_SKU_TIER" =~ ^(Free|Standard|Premium)$ ]] || err "AKS_SKU_TIER 必须是 Free、Standard 或 Premium，当前为 '$AKS_SKU_TIER'"
-  is_bool "$AKS_CILIUM_ENABLED" || err "AKS_CILIUM_ENABLED 必须是 true 或 false"
-  is_bool "$ORCH_POOL_ROTATION_ENABLED" || err "ORCH_POOL_ROTATION_ENABLED 必须是 true 或 false"
-  is_bool "$EGRESS_MIGRATION" || err "EGRESS_MIGRATION 必须是 true 或 false"
-  [[ "$AKS_OUTBOUND_TYPE" =~ ^(userAssignedNATGateway|loadBalancer)$ ]] || err "AKS_OUTBOUND_TYPE 只能是 userAssignedNATGateway 或 loadBalancer"
-  [[ "$DASHBOARD_POSTGRES_MODE" =~ ^(nat|private|disabled)$ ]] || err "DASHBOARD_POSTGRES_MODE 只能是 nat、private 或 disabled"
+  [[ "$AKS_SKU_TIER" =~ ^(Free|Standard|Premium)$ ]] || err 'AKS_SKU_TIER must be Free, Standard or Premium' 'AKS_SKU_TIER 必须是 Free、Standard 或 Premium'
+  [[ "$AKS_OUTBOUND_TYPE" =~ ^(userAssignedNATGateway|loadBalancer)$ ]] || err 'AKS_OUTBOUND_TYPE must be userAssignedNATGateway or loadBalancer' 'AKS_OUTBOUND_TYPE 只能是 userAssignedNATGateway 或 loadBalancer'
+  [[ "$DASHBOARD_POSTGRES_MODE" =~ ^(nat|private|disabled)$ ]] || err 'DASHBOARD_POSTGRES_MODE must be nat, private or disabled' 'DASHBOARD_POSTGRES_MODE 只能是 nat、private 或 disabled'
   if [[ ! $AKS_LB_OUTBOUND_PORTS =~ ^(0|[1-9][0-9]{0,4})$ ]] || (( AKS_LB_OUTBOUND_PORTS > 64000 || AKS_LB_OUTBOUND_PORTS % 8 != 0 )); then
-    err "AKS_LB_OUTBOUND_PORTS 必须是 0 到 64000 之间的 8 的倍数"
+    err 'AKS_LB_OUTBOUND_PORTS must be a multiple of 8 between 0 and 64000' 'AKS_LB_OUTBOUND_PORTS 必须是 0 到 64000 之间的 8 的倍数'
   elif [[ $AKS_OUTBOUND_TYPE == loadBalancer ]] && is_int "$SYSTEM_POOL_MAX_COUNT" && is_int "$ORCH_POOL_MAX_COUNT" && is_int "$BUILD_POOL_MAX_COUNT"; then
     local peak=$((10#$SYSTEM_POOL_MAX_COUNT + (33 * 10#$SYSTEM_POOL_MAX_COUNT + 99) / 100 + 10#$ORCH_POOL_MAX_COUNT + 10#$BUILD_POOL_MAX_COUNT + 2))
-    if (( peak * AKS_LB_OUTBOUND_PORTS > 64000 )); then err "单个 LB 出口 IP 无法为 $peak 台节点（含升级余量）分配足够的 SNAT 端口，请降低 AKS_LB_OUTBOUND_PORTS 或保留 NAT"; fi
+    if (( peak * AKS_LB_OUTBOUND_PORTS > 64000 )); then err "Insufficient SNAT ports for $peak nodes including surge; reduce AKS_LB_OUTBOUND_PORTS or keep NAT" "单个 LB 出口 IP 无法为 $peak 台节点（含升级余量）分配足够的 SNAT 端口，请降低 AKS_LB_OUTBOUND_PORTS 或保留 NAT"; fi
   fi
   if [[ $EGRESS_MIGRATION == true ]]; then
-    warn "出口迁移窗口：两套出口 IP 和 NAT Gateway 仍会计费，验收后按 docs/zh/operations.md 收尾"
+    warn 'Migration active: both IPs and NAT Gateway remain billable. Follow docs/operations.md.' '出口迁移窗口：两套出口 IP 和 NAT Gateway 仍会计费，验收后按 docs/zh/operations.md 收尾'
   elif [[ $AKS_OUTBOUND_TYPE == loadBalancer && $DASHBOARD_POSTGRES_MODE == nat ]]; then
-    err "AKS 的 LB 不覆盖 Dashboard 子网。移除 NAT 前请确认 PostgreSQL 私网可达并设 DASHBOARD_POSTGRES_MODE=private，或设为 disabled 关闭 Database 直连"
+    err 'AKS egress excludes the Dashboard. Set DASHBOARD_POSTGRES_MODE to private or disabled before retiring NAT.' 'AKS 的 LB 不覆盖 Dashboard 子网。移除 NAT 前请确认 PostgreSQL 私网可达并设 DASHBOARD_POSTGRES_MODE=private，或设为 disabled 关闭 Database 直连'
   fi
-  is_bool "$REDIS_HIGH_AVAILABILITY" || err "REDIS_HIGH_AVAILABILITY 必须是 true 或 false，当前为 '$REDIS_HIGH_AVAILABILITY'"
-  [[ "$STORAGE_REPLICATION" =~ ^(LRS|ZRS|GRS|GZRS)$ ]] || err "STORAGE_REPLICATION 必须是 LRS、ZRS、GRS 或 GZRS，当前为 '$STORAGE_REPLICATION'"
+  [[ "$STORAGE_REPLICATION" =~ ^(LRS|ZRS|GRS|GZRS)$ ]] || err 'STORAGE_REPLICATION must be LRS, ZRS, GRS or GZRS' 'STORAGE_REPLICATION 必须是 LRS、ZRS、GRS 或 GZRS'
   if ! is_int "$SANDBOX_HUGEPAGES" || [ "$SANDBOX_HUGEPAGES" -lt 512 ]; then
-    err "SANDBOX_HUGEPAGES 必须是不小于 512（1 GiB）的整数，当前为 '$SANDBOX_HUGEPAGES'"
+    err 'SANDBOX_HUGEPAGES must be an integer of at least 512 (1 GiB)' 'SANDBOX_HUGEPAGES 必须是不小于 512（1 GiB）的整数'
   fi
   if ! is_int "$TEAM_CONCURRENT_SANDBOXES" || [ "$TEAM_CONCURRENT_SANDBOXES" -lt 1 ]; then
-    err "TEAM_CONCURRENT_SANDBOXES 必须是不小于 1 的整数，当前为 '$TEAM_CONCURRENT_SANDBOXES'"
+    err 'TEAM_CONCURRENT_SANDBOXES must be a positive integer' 'TEAM_CONCURRENT_SANDBOXES 必须是不小于 1 的整数'
   elif is_int "$SANDBOX_HUGEPAGES" && is_int "$ORCH_POOL_MAX_COUNT"; then
     # 按 base 模板的 512 MiB 沙箱估算沙箱节点池扩到 MAX_COUNT 后的容量；更大的模板容量更小。
     local capacity=$((ORCH_POOL_MAX_COUNT * SANDBOX_HUGEPAGES * 2 / 512))
     if [ "$TEAM_CONCURRENT_SANDBOXES" -gt "$capacity" ]; then
-      warn "TEAM_CONCURRENT_SANDBOXES=$TEAM_CONCURRENT_SANDBOXES 超过沙箱节点池扩到 ORCH_POOL_MAX_COUNT 后约 $capacity 个 512 MiB 沙箱的容量，超出部分会因节点资源不足而创建失败"
+      warn "TEAM_CONCURRENT_SANDBOXES exceeds estimated capacity ($capacity sandboxes at 512 MiB)" "TEAM_CONCURRENT_SANDBOXES 超过最大池约 $capacity 个 512 MiB 沙箱的容量，超出部分可能创建失败"
     fi
   fi
-  is_bool "$STORAGE_PUBLIC_NETWORK_ACCESS" || err "STORAGE_PUBLIC_NETWORK_ACCESS 必须是 true 或 false，当前为 '$STORAGE_PUBLIC_NETWORK_ACCESS'"
-  [[ "$REDIS_SKU" =~ ^[A-Za-z]+_[A-Za-z0-9]+$ ]] || err "REDIS_SKU 必须是 Azure Managed Redis SKU（例如 Balanced_B1），当前为 '$REDIS_SKU'"
+  [[ "$REDIS_SKU" =~ ^[A-Za-z]+_[A-Za-z0-9]+$ ]] || err 'Use an Azure Managed Redis SKU such as Balanced_B1' 'REDIS_SKU 必须是 Azure Managed Redis SKU（例如 Balanced_B1）'
 
   # state 私有终结点：三项要么都为空，要么都填写。
   local pe_set=0
@@ -218,75 +224,126 @@ validate_env() {
   [ -n "$STATE_PE_LOCATION" ] && pe_set=$((pe_set + 1))
   [ -n "$STATE_PE_DNS_ZONE_ID" ] && pe_set=$((pe_set + 1))
   if [ "$pe_set" -ne 0 ] && [ "$pe_set" -ne 3 ]; then
-    err "STATE_PE_SUBNET_ID、STATE_PE_LOCATION、STATE_PE_DNS_ZONE_ID 必须同时为空或同时填写"
+    err 'Set all three STATE_PE_* values or leave all empty' 'STATE_PE_SUBNET_ID、STATE_PE_LOCATION、STATE_PE_DNS_ZONE_ID 必须同时为空或同时填写'
   elif [ "$pe_set" -eq 3 ]; then
     [[ "$STATE_PE_SUBNET_ID" =~ ^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft.Network/virtualNetworks/[^/]+/subnets/[^/]+$ ]] ||
-      err "STATE_PE_SUBNET_ID 必须是子网的完整资源 ID（/subscriptions/.../virtualNetworks/<vnet>/subnets/<subnet>）"
+      err 'STATE_PE_SUBNET_ID must be a full subnet resource ID' 'STATE_PE_SUBNET_ID 必须是子网的完整资源 ID'
     [[ "$STATE_PE_DNS_ZONE_ID" =~ ^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft.Network/privateDnsZones/privatelink\.blob\.core\.windows\.net$ ]] ||
-      err "STATE_PE_DNS_ZONE_ID 必须是 privatelink.blob.core.windows.net 私有 DNS 区域的完整资源 ID"
-    [[ "$STATE_PE_LOCATION" =~ ^[a-z0-9]+$ ]] || err "STATE_PE_LOCATION 必须是区域短名称（与该子网所在 VNet 的区域一致）"
+      err 'STATE_PE_DNS_ZONE_ID must identify a privatelink.blob.core.windows.net zone' 'STATE_PE_DNS_ZONE_ID 必须是 privatelink.blob.core.windows.net 私有 DNS 区域的完整资源 ID'
+    [[ "$STATE_PE_LOCATION" =~ ^[a-z0-9]+$ ]] || err 'Set STATE_PE_LOCATION to the subnet region' 'STATE_PE_LOCATION 必须是区域短名称（与该子网所在 VNet 的区域一致）'
   fi
 
   # PostgreSQL 连接串（与 platform 变量的校验规则一致）。
   if ! [[ "$PG_CONNECTION" =~ ^postgres(ql)?://[^@/]+@[^/]+/[^?]+ ]]; then
-    err "PG_CONNECTION 必须形如 postgresql://user:password@host:5432/database?sslmode=verify-full（密码中的特殊字符需 URL 编码）"
+    err 'PG_CONNECTION must be a PostgreSQL URL with an encoded password, host and database' 'PG_CONNECTION 必须是含账号、主机名和数据库名的 PostgreSQL URL（密码中的特殊字符需 URL 编码）'
   elif [[ "$PG_CONNECTION" != *sslmode=* ]]; then
-    warn "PG_CONNECTION 未指定 sslmode，建议加上 sslmode=verify-full"
+    warn 'Consider adding sslmode=verify-full to PG_CONNECTION' 'PG_CONNECTION 未指定 sslmode，建议加上 sslmode=verify-full'
   fi
 
   # Dashboard（terraform/dashboard）。
-  [[ "$DASHBOARD_MIN_REPLICAS" =~ ^[01]$ ]] || err "DASHBOARD_MIN_REPLICAS 必须是 0 或 1"
+  [[ "$DASHBOARD_MIN_REPLICAS" =~ ^[01]$ ]] || err 'DASHBOARD_MIN_REPLICAS must be 0 or 1' 'DASHBOARD_MIN_REPLICAS 必须是 0 或 1'
   if [ -n "$DASHBOARD_TOKEN" ] && ! [[ "$DASHBOARD_TOKEN" =~ ^[!-~]{16,}$ ]]; then
-    err "DASHBOARD_TOKEN 必须为空（自动生成）或至少 16 个可见 ASCII 字符（不含空白）"
+    err 'DASHBOARD_TOKEN must be empty or at least 16 visible ASCII characters' 'DASHBOARD_TOKEN 必须为空（自动生成）或至少 16 个可见 ASCII 字符（不含空白）'
+  fi
+  if [[ $DASHBOARD_AUTH_MODE == entra ]]; then
+    [[ -z $DASHBOARD_TOKEN ]] || err 'Leave DASHBOARD_TOKEN empty in Entra mode' 'Entra 模式下 DASHBOARD_TOKEN 必须为空'
+  elif [[ $DASHBOARD_AUTH_MODE != token || -n $DASHBOARD_ENTRA_ROLES ]]; then
+    err 'Use DASHBOARD_AUTH_MODE=entra with roles or token with empty DASHBOARD_ENTRA_ROLES' '使用 entra 并分配角色，或使用 token 且将 DASHBOARD_ENTRA_ROLES 留空'
+  fi
+  if [[ $DASHBOARD_BUILD_CONTROL == true && ( $DASHBOARD_AUTH_MODE != entra || $BUILD_POOL_AUTO_STOP_MINUTES == 0 ) ]]; then
+    err 'DASHBOARD_BUILD_CONTROL requires Entra and BUILD_POOL_AUTO_STOP_MINUTES >= 15' 'DASHBOARD_BUILD_CONTROL 需要 Entra 和至少 15 分钟的自动停池配置'
+  fi
+  if [[ -n $OPS_ALERT_WEBHOOK_URL && ! $OPS_ALERT_WEBHOOK_URL =~ ^https://[^[:space:]#]+$ ]]; then
+    err 'OPS_ALERT_WEBHOOK_URL must be an HTTPS URL' 'OPS_ALERT_WEBHOOK_URL 必须是 HTTPS 地址'
   fi
 
   # CIDR、JSON 的检查交给 python3 标准库。
   local py_out
   if ! py_out="$(python3 -I - <<'PY'
-import ipaddress, json, os, sys
+import ipaddress, json, os, re, sys
 e = os.environ
 errs = []
+def error(en, zh):
+    errs.append(zh if e.get('E2B_LANG', '').startswith('zh') else en)
+
+if e['DASHBOARD_AUTH_MODE'] == 'entra':
+    try:
+        roles = json.loads(e['DASHBOARD_ENTRA_ROLES'])
+        if (not isinstance(roles, dict) or 'Administrator' not in roles.values()
+                or any(not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', k, re.I)
+                       or v not in ('Viewer', 'Operator', 'Administrator') for k, v in roles.items())):
+            raise ValueError
+    except ValueError:
+        error('DASHBOARD_ENTRA_ROLES needs a JSON GUID-to-role map including an Administrator',
+              'DASHBOARD_ENTRA_ROLES 需要从 GUID 到角色的 JSON 对象，必须包含 Administrator')
+
+if e['AKS_AVAILABILITY_ZONES']:
+    zones = [z.strip() for z in e['AKS_AVAILABILITY_ZONES'].split(',')]
+    if len(set(zones)) != len(zones) or len(zones) < 2 or not set(zones) <= {'1', '2', '3'}:
+        error('AKS_AVAILABILITY_ZONES needs two or three distinct zones (1,2,3)', 'AKS_AVAILABILITY_ZONES 需填写 2–3 个不同的可用区（1,2,3）')
+    for k in ('SYSTEM_POOL_MIN_COUNT', 'ORCH_POOL_MIN_COUNT'):
+        if e[k].isdigit() and int(e[k]) < len(zones):
+            error(f'{k} must cover all selected zones', f'{k} 不能小于选择的可用区数量')
+
 def net(k):
     try:
-        return ipaddress.ip_network(e[k], strict=True)
-    except ValueError as x:
-        errs.append(f"{k} 不是合法的 CIDR（{e[k]}）：{x}")
+        return ipaddress.IPv4Network(e[k], strict=True)
+    except ValueError:
+        error(f"{k} must be an IPv4 network in CIDR notation", f"{k} 不是合法的 IPv4 CIDR")
 nets = {k: net(k) for k in ["VNET_CIDR", "SUBNET_SYSTEM_CIDR", "SUBNET_SANDBOX_CIDR", "SUBNET_PRIVATE_ENDPOINT_CIDR", "SUBNET_DASHBOARD_CIDR", "POD_CIDR", "SERVICE_CIDR"]}
 if all(nets.values()):
     vnet = nets["VNET_CIDR"]
     subs = ["SUBNET_SYSTEM_CIDR", "SUBNET_SANDBOX_CIDR", "SUBNET_PRIVATE_ENDPOINT_CIDR", "SUBNET_DASHBOARD_CIDR"]
     for k in subs:
         if not nets[k].subnet_of(vnet):
-            errs.append(f"{k}（{nets[k]}）必须在 VNET_CIDR（{vnet}）之内")
+            error(f"{k} must be within VNET_CIDR", f"{k}（{nets[k]}）必须在 VNET_CIDR（{vnet}）之内")
     if nets["SUBNET_DASHBOARD_CIDR"].prefixlen > 27:
-        errs.append(f"SUBNET_DASHBOARD_CIDR（{nets['SUBNET_DASHBOARD_CIDR']}）至少要 /27（Container Apps 环境的要求）")
+        error('SUBNET_DASHBOARD_CIDR must be /27 or larger', 'SUBNET_DASHBOARD_CIDR 至少要 /27（Container Apps 环境的要求）')
     for i, a in enumerate(subs):
         for b in subs[i + 1:]:
             if nets[a].overlaps(nets[b]):
-                errs.append(f"{a}（{nets[a]}）与 {b}（{nets[b]}）重叠")
+                error(f"{a} overlaps {b}", f"{a}（{nets[a]}）与 {b}（{nets[b]}）重叠")
     reserved = {"沙箱内部网段 10.11.0.0/16": ipaddress.ip_network("10.11.0.0/16"),
                 "沙箱内部网段 10.12.0.0/16": ipaddress.ip_network("10.12.0.0/16")}
     for k in ["VNET_CIDR", "POD_CIDR", "SERVICE_CIDR"]:
         for name, r in reserved.items():
             if nets[k].overlaps(r):
-                errs.append(f"{k}（{nets[k]}）与{name}重叠")
+                error(f"{k} overlaps sandbox network {r}", f"{k}（{nets[k]}）与{name}重叠")
     for a, b in [("VNET_CIDR", "POD_CIDR"), ("VNET_CIDR", "SERVICE_CIDR"), ("POD_CIDR", "SERVICE_CIDR")]:
         if nets[a].overlaps(nets[b]):
-            errs.append(f"{a}（{nets[a]}）与 {b}（{nets[b]}）重叠")
+            error(f"{a} overlaps {b}", f"{a}（{nets[a]}）与 {b}（{nets[b]}）重叠")
+    service = nets['SERVICE_CIDR']
+    reserved_ips = {service.network_address, service.broadcast_address, service[1] if service.num_addresses > 1 else service[0]}
     try:
-        dns = ipaddress.ip_address(e["DNS_SERVICE_IP"])
-        if dns not in nets["SERVICE_CIDR"]:
-            errs.append(f"DNS_SERVICE_IP（{dns}）必须在 SERVICE_CIDR（{nets['SERVICE_CIDR']}）之内")
+        dns = ipaddress.IPv4Address(e['DNS_SERVICE_IP'])
+        if dns not in service or dns in reserved_ips:
+            error('DNS_SERVICE_IP must be an available address in SERVICE_CIDR', 'DNS_SERVICE_IP 必须是 SERVICE_CIDR 中的可用地址')
+        reserved_ips.add(dns)
     except ValueError:
-        errs.append(f"DNS_SERVICE_IP 不是合法 IP（{e['DNS_SERVICE_IP']}）")
+        error('DNS_SERVICE_IP must be an IPv4 address', 'DNS_SERVICE_IP 必须是 IPv4 地址')
+    try:
+        values = json.loads(e['E2B_VALUES'] or '{}')
+        fixed = values.get('fixedClusterIPs', {}) if isinstance(values, dict) else {}
+        if not isinstance(fixed, dict):
+            raise ValueError
+        for i, key in enumerate(('vector', 'clickhouse', 'otelCollector'), 200):
+            if key in fixed and not isinstance(fixed[key], str):
+                raise ValueError
+            ip = ipaddress.IPv4Address(fixed[key]) if key in fixed else service[i]
+            if ip not in service or ip in reserved_ips:
+                raise ValueError
+            reserved_ips.add(ip)
+    except (ValueError, IndexError):
+        error('Check SERVICE_CIDR and fixedClusterIPs: offsets 200–202 or overrides must be usable, distinct and separate from DNS_SERVICE_IP',
+              '请核对 SERVICE_CIDR 与 fixedClusterIPs：偏移 200–202 或手动地址须可用、互不重复且与 DNS_SERVICE_IP 不冲突')
 for k in ["API_SERVER_AUTHORIZED_IP_RANGES", "DASHBOARD_ALLOWED_IP_RANGES"]:
     for x in [s.strip() for s in e[k].split(",") if s.strip()]:
         try:
             n = ipaddress.ip_network(x, strict=False)
             if n.version != 4 or n.is_private:
-                errs.append(f"{k} 中的 {x} 必须是公网 IPv4 CIDR")
+                error(f"{k} requires public IPv4 CIDRs", f"{k} 中的 {x} 必须是公网 IPv4 CIDR")
         except ValueError:
-            errs.append(f"{k} 中的 {x} 不是合法的 CIDR")
+            error(f"Invalid CIDR in {k}", f"{k} 中的 {x} 不是合法的 CIDR")
 for k in ["EXTRA_TAGS", "E2B_VALUES"]:
     if not e[k].strip():
         continue
@@ -297,150 +354,125 @@ for k in ["EXTRA_TAGS", "E2B_VALUES"]:
         if k == "EXTRA_TAGS" and not all(isinstance(t, str) for t in v.values()):
             raise ValueError("标签值必须都是字符串")
     except ValueError as x:
-        errs.append(f"{k} 必须为空或 JSON 对象（例如 {{\"owner\": \"team-a\"}}）：{x}")
+        error(f"{k} must be empty or a JSON object; tags need string values", f"{k} 必须为空或 JSON 对象：{x}")
 print("\n".join(errs))
 sys.exit(1 if errs else 0)
 PY
 )"; then
+    [[ -n $py_out ]] || err 'Failed to validate network and JSON settings' '网络或 JSON 校验程序运行失败'
     while IFS= read -r x; do [ -n "$x" ] && err "$x"; done <<<"$py_out"
   fi
 
-  report_env ".env 检查"
+  report_env .env
 }
+
+# Online validation for stages which can actually provision nodes. Only query the target cluster.
+check_aks_capacity() (
+  local sub=$AZURE_SUBSCRIPTION_ID loc=$AZURE_LOCATION tmp out versions
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  echo '[]' >"$tmp/current.json"
+  if [[ -n $1 ]]; then
+    if ! az aks list -g "$RESOURCE_GROUP" --subscription "$sub" --only-show-errors -o json \
+      --query "[?name=='aks-$NAME_PREFIX'].{power:powerState.code,pools:agentPoolProfiles[].{name:name,vmSize:vmSize,count:count,power:powerState.code}}" >"$tmp/current.json"; then
+      msg 'Cannot determine current AKS node counts. Check AKS read access.' '无法读取 AKS 当前节点数，请检查集群读取权限。' >&2
+      exit 1
+    fi
+  fi
+  # Existing clusters upgrade separately. Terraform ignores their Kubernetes version.
+  if grep -Eq '^[[:space:]]*\[[[:space:]]*\][[:space:]]*$' "$tmp/current.json"; then
+    versions="$(az aks get-versions -l "$loc" --subscription "$sub" --query 'values[].version' -o tsv 2>/dev/null || true)"
+    if [[ -n $versions ]] && ! grep -Fxq "$(cut -d. -f1-2 <<<"$KUBERNETES_VERSION")" <<<"$versions"; then
+      err "KUBERNETES_VERSION=$KUBERNETES_VERSION unavailable in $loc: ${versions//$'\n'/ }" "KUBERNETES_VERSION=$KUBERNETES_VERSION 在 $loc 不可用，可选：${versions//$'\n'/ }"
+    fi
+  fi
+  if az rest --method get -o json \
+      --url "https://management.azure.com/subscriptions/$sub/providers/Microsoft.Compute/skus?api-version=2021-07-01&\$filter=location%20eq%20'$loc'" \
+      >"$tmp/skus.json" 2>/dev/null &&
+    az vm list-usage -l "$loc" --subscription "$sub" -o json >"$tmp/usage.json" 2>/dev/null; then
+    if ! out=$(python3 -I "$ROOT/scripts/lib/aks_quota.py" "$tmp/skus.json" "$tmp/usage.json" "$tmp/current.json"); then
+      err 'Could not interpret Azure SKU, usage or pool data.' '无法解析 Azure 机型、用量或节点池信息。'
+    else
+      while IFS=$'\t' read -r kind text; do
+        case "$kind" in E) err "$text" ;; W) warn "$text" ;; esac
+      done <<<"$out"
+    fi
+  else
+    warn "Could not check VM sizes or quota in $loc." "无法查询 $loc 的 VM 规格或配额，跳过该项检查"
+  fi
+  report_env AKS
+)
 
 # 在线检查：需要 az login。只读，不修改任何 Azure 资源。
 validate_azure() {
-  local sub="$AZURE_SUBSCRIPTION_ID" loc="$AZURE_LOCATION" x state
+  local sub="$AZURE_SUBSCRIPTION_ID" loc="$AZURE_LOCATION" x state stage="${1:-check}"
 
   state="$(az account show -s "$sub" --query state -o tsv 2>/dev/null || true)"
   if [ -z "$state" ]; then
-    err "当前 az login 的账号无法访问订阅 $sub（AZURE_SUBSCRIPTION_ID）。请检查订阅 ID，或用有权限的账号 az login"
-    report_env "Azure 检查"
+    err 'Cannot access AZURE_SUBSCRIPTION_ID. Check az login and the selected subscription.' '当前登录账号无法访问 AZURE_SUBSCRIPTION_ID，请检查订阅或重新 az login。'
+    report_env Azure
   fi
-  [ "$state" = "Enabled" ] || err "订阅 $sub 的状态是 $state，不是 Enabled"
+  [ "$state" = "Enabled" ] || err "Subscription state: $state (expected Enabled)" "订阅状态是 $state，需要 Enabled"
 
   local locations
-  locations="$(az account list-locations -o tsv --query "[?metadata.regionType=='Physical'].name" 2>/dev/null)"
-  grep -qx "$loc" <<<"$locations" || err "AZURE_LOCATION=$loc 不是订阅中可用的区域（az account list-locations -o table）"
+  locations="$(az account list-locations --subscription "$sub" -o tsv --query "[?metadata.regionType=='Physical'].name" 2>/dev/null || true)"
+  grep -qx "$loc" <<<"$locations" || err "AZURE_LOCATION=$loc is unavailable. Check az account list-locations." "AZURE_LOCATION=$loc 不是订阅中可用的区域（az account list-locations -o table）"
   if [ -n "$REDIS_LOCATION" ] && ! grep -qx "$REDIS_LOCATION" <<<"$locations"; then
-    err "REDIS_LOCATION=$REDIS_LOCATION 不是订阅中可用的区域"
+    err "REDIS_LOCATION=$REDIS_LOCATION is unavailable" "REDIS_LOCATION=$REDIS_LOCATION 不是订阅中可用的区域"
   fi
   if [ -n "$STATE_PE_LOCATION" ] && ! grep -qx "$STATE_PE_LOCATION" <<<"$locations"; then
-    err "STATE_PE_LOCATION=$STATE_PE_LOCATION 不是订阅中可用的区域"
+    err "STATE_PE_LOCATION=$STATE_PE_LOCATION is unavailable" "STATE_PE_LOCATION=$STATE_PE_LOCATION 不是订阅中可用的区域"
   fi
-  report_env "Azure 检查"
+  report_env Azure
 
   # 资源提供程序必须已注册，否则创建资源时报 MissingSubscriptionRegistration。
   local rp
   for rp in Microsoft.ContainerService Microsoft.Compute Microsoft.Network Microsoft.Storage Microsoft.Cache Microsoft.ManagedIdentity \
     Microsoft.App Microsoft.OperationalInsights Microsoft.ContainerRegistry; do
     state="$(az provider show -n "$rp" --subscription "$sub" --query registrationState -o tsv 2>/dev/null || true)"
-    [ "$state" = "Registered" ] || err "资源提供程序 $rp 未注册（当前：${state:-未知}）。执行 az provider register -n $rp --subscription $sub 并等待状态变为 Registered"
+    [ "$state" = "Registered" ] || err "Register $rp in the target subscription and wait for Registered (az provider register -n $rp)." "资源提供程序 $rp 未注册。在目标订阅中执行 az provider register -n $rp 并等待状态变为 Registered。"
   done
-
-  # AKS 版本。
-  local versions
-  versions="$(az aks get-versions -l "$loc" --subscription "$sub" --query "values[].version" -o tsv 2>/dev/null || true)"
-  if [ -n "$versions" ] && ! grep -qx "$(cut -d. -f1-2 <<<"$KUBERNETES_VERSION")" <<<"$versions"; then
-    err "KUBERNETES_VERSION=$KUBERNETES_VERSION 在 $loc 不可用，可选：$(tr '\n' ' ' <<<"$versions")"
-  fi
-
-  # VM 规格可用性与 vCPU 配额（按初始节点数 min_count 计算，max_count 只给出警告）。
-  # az vm list-skus 在客户端过滤全量列表，单次约 1-2 分钟；直接调用 REST API 按区域过滤，只取一次。
-  local tmp out
-  tmp="$(mktemp -d)"
-  if az rest --method get -o json \
-      --url "https://management.azure.com/subscriptions/$sub/providers/Microsoft.Compute/skus?api-version=2021-07-01&\$filter=location%20eq%20'$loc'" \
-      >"$tmp/skus.json" 2>/dev/null &&
-    az vm list-usage -l "$loc" --subscription "$sub" -o json >"$tmp/usage.json" 2>/dev/null; then
-    out="$(python3 -I - "$tmp/skus.json" "$tmp/usage.json" <<'PY' || true
-import json, os, re, sys
-e = os.environ
-loc = e["AZURE_LOCATION"]
-skus = {s["name"]: s for s in json.load(open(sys.argv[1]))["value"] if s.get("resourceType") == "virtualMachines"}
-usage = {u["name"]["value"]: (int(u["currentValue"]), int(u["limit"])) for u in json.load(open(sys.argv[2]))}
-need_min, need_max = {}, {}
-for pool, desc in [("SYSTEM", "系统"), ("ORCH", "沙箱"), ("BUILD", "构建")]:
-    vm = e[f"{pool}_POOL_VM_SIZE"]
-    mn, mx = int(e[f"{pool}_POOL_MIN_COUNT"]), int(e[f"{pool}_POOL_MAX_COUNT"])
-    s = skus.get(vm)
-    if not s:
-        print(f"E\t{pool}_POOL_VM_SIZE={vm} 在 {loc} 不存在（大小写需一致，例如 Standard_D8ds_v6）")
-        continue
-    if any(r.get("type") == "Location" for r in s.get("restrictions", [])):
-        print(f"E\t{pool}_POOL_VM_SIZE={vm} 在 {loc} 对当前订阅不可用（NotAvailableForSubscription），请换规格或区域")
-        continue
-    caps = {c["name"]: c["value"] for c in s.get("capabilities", [])}
-    if pool != "SYSTEM" and not re.match(r"^Standard_[DE]\d+[a-z]*_v[56]$", vm):
-        print(f"W\t{pool}_POOL_VM_SIZE={vm}：{desc}节点需要支持嵌套虚拟化，已验证的是 Dv5/Dv6、Ev5/Ev6 系列（如 Standard_D8ds_v6）")
-    v = int(caps.get("vCPUs", "0"))
-    mem = float(caps.get("MemoryGB", "0"))
-    if pool == "SYSTEM" and (v < 4 or mem < 16):
-        print(f"E\tSYSTEM_POOL_VM_SIZE={vm}（{v} vCPU / {mem:g} GiB）太小：系统组件合计约需 2.5 vCPU / 5 GiB，加上 AKS 系统组件至少要 4 vCPU / 16 GiB")
-    if pool != "SYSTEM":
-        hp_gib = int(e["SANDBOX_HUGEPAGES"]) * 2 / 1024
-        if hp_gib > mem / 2:
-            print(f"E\tSANDBOX_HUGEPAGES={e['SANDBOX_HUGEPAGES']}（{hp_gib:g} GiB）超过 {pool}_POOL_VM_SIZE={vm} 内存（{mem:g} GiB）的一半，节点会因内存不足无法运行 orchestrator，请调小")
-    for f in (s["family"], "cores"):
-        need_min[f] = need_min.get(f, 0) + mn * v
-        need_max[f] = need_max.get(f, 0) + mx * v
-for f in need_min:
-    if f not in usage:
-        continue
-    cur, lim = usage[f]
-    free = lim - cur
-    name = "区域总 vCPU（cores）" if f == "cores" else f
-    if free < need_min[f]:
-        print(f"E\t{loc} 的 vCPU 配额不足：{name} 剩余 {free}（已用 {cur} / 上限 {lim}），初始节点需要 {need_min[f]}。请申请提高配额，或调小节点数/规格")
-    elif free < need_max[f]:
-        print(f"W\t{loc} 的 {name} 剩余 vCPU 配额 {free}，小于各节点池扩到 MAX_COUNT 所需的 {need_max[f]}，自动扩容会受限")
-PY
-)"
-    while IFS=$'\t' read -r kind msg; do
-      case "$kind" in E) err "$msg" ;; W) warn "$msg" ;; esac
-    done <<<"$out"
-  else
-    warn "无法查询 $loc 的 VM 规格或配额，跳过该项检查"
-  fi
-  rm -rf "$tmp"
 
   # 统一资源组：已存在但不是本仓库的 bootstrap 创建的，bootstrap 会报 already exists；区域不同会导致重建。
   local rg_loc bootstrap_state="$ROOT/terraform/bootstrap/terraform.tfstate"
   rg_loc="$(az group show -n "$RESOURCE_GROUP" --subscription "$sub" --query location -o tsv 2>/dev/null || true)"
   if [ -n "$rg_loc" ]; then
     if ! { [ -f "$bootstrap_state" ] && grep -q "\"name\": \"$RESOURCE_GROUP\"" "$bootstrap_state"; }; then
-      err "资源组 $RESOURCE_GROUP 已存在，但不是本仓库的 bootstrap 创建的（terraform/bootstrap/terraform.tfstate 中没有它）。请换一个 RESOURCE_GROUP，或先删除该资源组"
+      err 'Existing RESOURCE_GROUP does not match local bootstrap state. Restore that state or choose a new group.' '资源组已存在，与本地 bootstrap state 不符。请恢复该 state 或选择新资源组。'
     elif [ "$rg_loc" != "$loc" ]; then
-      err "资源组 $RESOURCE_GROUP 位于 $rg_loc，与 AZURE_LOCATION=$loc 不一致；部署后更改区域会删除并重建全部资源。请把 AZURE_LOCATION 改回 $rg_loc"
+      err "Set AZURE_LOCATION back to $rg_loc to avoid recreating resources." "更改区域会重建资源，请把 AZURE_LOCATION 改回 $rg_loc。"
     fi
   fi
   if [ -f "$ROOT/terraform/backend.hcl" ]; then
     x="$(backend_value resource_group_name)"
     [ "$x" = "$RESOURCE_GROUP" ] ||
-      err "terraform/backend.hcl 中的资源组（$x）与 RESOURCE_GROUP（$RESOURCE_GROUP）不一致。部署后不能更改资源组；如确需更换，请先用原值执行 scripts/destroy.sh --all"
+      err 'RESOURCE_GROUP must match terraform/backend.hcl. Restore the original value.' 'RESOURCE_GROUP 与 terraform/backend.hcl 不一致，请恢复原值。'
   fi
 
   # state 私有终结点引用的子网与 DNS 区域必须存在，且终结点区域与 VNet 一致。
   if [ -n "$STATE_PE_SUBNET_ID" ]; then
     local vnet_loc
     az network vnet subnet show --ids "$STATE_PE_SUBNET_ID" --query id -o tsv >/dev/null 2>&1 ||
-      err "STATE_PE_SUBNET_ID 指向的子网不存在或无权访问：$STATE_PE_SUBNET_ID"
+      err 'Cannot access STATE_PE_SUBNET_ID' 'STATE_PE_SUBNET_ID 指向的子网不存在或无权访问'
     vnet_loc="$(az resource show --ids "${STATE_PE_SUBNET_ID%/subnets/*}" --query location -o tsv 2>/dev/null || true)"
     [ -z "$vnet_loc" ] || [ "$vnet_loc" = "$STATE_PE_LOCATION" ] ||
-      err "STATE_PE_LOCATION=$STATE_PE_LOCATION 与子网所在 VNet 的区域（$vnet_loc）不一致"
+      err "STATE_PE_LOCATION must match the VNet location ($vnet_loc)" "STATE_PE_LOCATION 与子网所在 VNet 的区域（$vnet_loc）不一致"
     az network private-dns zone show --ids "$STATE_PE_DNS_ZONE_ID" --query id -o tsv >/dev/null 2>&1 ||
-      err "STATE_PE_DNS_ZONE_ID 指向的私有 DNS 区域不存在或无权访问：$STATE_PE_DNS_ZONE_ID"
+      err 'Cannot access STATE_PE_DNS_ZONE_ID' 'STATE_PE_DNS_ZONE_ID 指向的私有 DNS 区域不存在或无权访问'
   fi
 
   # PostgreSQL 主机名在部署机上能否解析（私有 DNS 可能只在集群 VNet 内可解析，因此只警告）。
   local pg_host
   pg_host="$(sed -E 's#^[a-z]+://[^@]*@([^:/?]+).*#\1#' <<<"$PG_CONNECTION")"
   getent hosts "$pg_host" >/dev/null 2>&1 ||
-    warn "PG_CONNECTION 的主机 $pg_host 在部署机上无法解析；如果它只在集群 VNet 内可解析可以忽略，否则请检查主机名"
+    warn 'The PostgreSQL host does not resolve here. Verify DNS from the cluster VNet.' '部署机无法解析 PostgreSQL 主机，请在集群 VNet 内确认 DNS。'
 
   check_secret_auth "$pg_host"
 
-  report_env "Azure 检查"
+  report_env "$(msg 'Azure checks' 'Azure 检查')"
+  case "$stage" in
+    check|all|infra|infra-plan) check_aks_capacity "$rg_loc" ;;
+  esac
 }
 
 # 上游 E2B 连接 PostgreSQL 只接受连接串密码，连接 Redis 只接受访问密钥，不支持托管身份。组织策略若关闭
@@ -456,8 +488,8 @@ check_secret_auth() {
     state="$(az postgres flexible-server show --ids "$pg_id" --only-show-errors --query authConfig.passwordAuth -o tsv 2>/dev/null || true)"
     case "$state" in
       Enabled) ;;
-      "") warn "无法读取 PostgreSQL ${pg_id##*/} 的认证配置，跳过密码认证检查" ;;
-      *) warn "PostgreSQL ${pg_id##*/} 的密码认证为 $state：E2B 只能用 PG_CONNECTION 中的密码登录，API、db-migrator 和 Dashboard 将无法连接。请确认是否被组织策略关闭，恢复为 Enabled（az postgres flexible-server update --ids <ID> --password-auth Enabled）或申请豁免" ;;
+      "") warn 'Cannot verify the PostgreSQL password authentication setting.' '无法读取 PostgreSQL 认证配置，跳过密码认证检查。' ;;
+      *) warn "PostgreSQL password authentication: $state. E2B requires password authentication; check with your administrator." "PostgreSQL ${pg_id##*/} 的密码认证为 $state：E2B 需要密码认证，请联系管理员。" ;;
     esac
   fi
 
@@ -468,8 +500,8 @@ check_secret_auth() {
       --only-show-errors --query accessKeysAuthentication -o tsv 2>/dev/null || true)"
     case "$state" in
       Enabled) ;;
-      "") warn "无法读取 Redis $cluster 的访问密钥配置，跳过检查" ;;
-      *) warn "Redis $cluster 的访问密钥认证为 $state：E2B 只能用访问密钥（REDIS_PASSWORD）连接，API 和 orchestrator 将无法连接。请确认是否被组织策略关闭；部署 infra 会按配置尝试恢复为 Enabled，若被策略拒绝需申请豁免" ;;
+      "") warn 'Cannot verify the Redis access key setting.' '无法读取 Redis 的访问密钥配置，跳过检查。' ;;
+      *) warn "Redis access key authentication: $state. E2B requires access keys; check with your administrator." "Redis $cluster 的访问密钥认证为 $state：E2B 需要访问密钥，请联系管理员。" ;;
     esac
   fi
 }
@@ -478,9 +510,9 @@ check_secret_auth() {
 check_no_tfvars() {
   local f
   for f in "$ROOT"/terraform/{bootstrap,infra,platform,dashboard}/{terraform.tfvars,terraform.tfvars.json,*.auto.tfvars,*.auto.tfvars.json}; do
-    [ -e "$f" ] && err "${f#"$ROOT"/} 会覆盖 .env 中的配置。部署配置已统一到 .env，请把其中的设置迁移到 .env 后删除该文件"
+    [ -e "$f" ] && err "Move ${f#"$ROOT"/} settings to .env and remove the conflicting file." "${f#"$ROOT"/} 会覆盖 .env，请把其中的设置迁移到 .env 后删除该文件。"
   done
-  report_env "配置来源检查"
+  report_env "$(msg 'Configuration source' '配置来源检查')"
 }
 
 export_tf_vars() {
@@ -495,6 +527,8 @@ export_tf_vars() {
   export TF_VAR_kubernetes_version="$KUBERNETES_VERSION"
   export TF_VAR_aks_sku_tier="$AKS_SKU_TIER"
   export TF_VAR_aks_cilium_enabled="$AKS_CILIUM_ENABLED"
+  TF_VAR_aks_availability_zones=$(hcl_list "$AKS_AVAILABILITY_ZONES")
+  export TF_VAR_aks_availability_zones
   export TF_VAR_aks_outbound_type="$AKS_OUTBOUND_TYPE"
   export TF_VAR_aks_lb_outbound_ports="$AKS_LB_OUTBOUND_PORTS"
   export TF_VAR_egress_migration="$EGRESS_MIGRATION"
@@ -527,6 +561,10 @@ export_tf_vars() {
   export TF_VAR_postgres_connection_string="$PG_CONNECTION"
   export TF_VAR_postgres_server_id="$POSTGRES_SERVER_ID"
   export TF_VAR_dashboard_token="$DASHBOARD_TOKEN"
+  export TF_VAR_dashboard_auth_mode="$DASHBOARD_AUTH_MODE"
+  export TF_VAR_dashboard_build_control="$DASHBOARD_BUILD_CONTROL"
+  if [[ -n $DASHBOARD_ENTRA_ROLES ]]; then export TF_VAR_dashboard_entra_roles="$DASHBOARD_ENTRA_ROLES"; else unset TF_VAR_dashboard_entra_roles; fi
+  export TF_VAR_ops_alert_webhook_url="$OPS_ALERT_WEBHOOK_URL"
   export TF_VAR_alert_email="$ALERT_EMAIL"
   export TF_VAR_dashboard_min_replicas="$DASHBOARD_MIN_REPLICAS"
   export TF_VAR_dashboard_postgres_mode="$DASHBOARD_POSTGRES_MODE"

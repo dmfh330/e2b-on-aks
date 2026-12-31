@@ -27,6 +27,7 @@ export function recordFailure(ip: string, now = Date.now()): void {
 }
 
 /** One JSON line per event, collected by Log Analytics. Never includes the token. */
-export function audit(event: "write" | "auth_failed", ip: string, method: string, path: string): void {
-  console.log(JSON.stringify({ audit: event, ip, method, path }));
+export function audit(event: "write" | "auth_failed" | "forbidden" | "sign_in", ip: string, method: string,
+  path: string, user?: { actor: string; role: string }, status?: number): void {
+  console.log(JSON.stringify({ audit: event, ip, method, path, actor: user?.actor, role: user?.role, status }));
 }

@@ -57,7 +57,7 @@ storage:
 kubeletClientId: ""
 
 # orchestrator 运行在宿主机命名空间，读不到集群 DNS，只能用固定 ClusterIP 访问集群内服务。
-# 必须位于 AKS service CIDR 内且不与动态分配冲突（默认 10.96.0.0/16，取低段）。
+# platform 从 AKS Service CIDR 推导偏移 200–202；以下地址仅供独立使用 chart 时参考。
 fixedClusterIPs:
   vector: 10.96.0.200
   clickhouse: 10.96.0.201
@@ -92,7 +92,7 @@ nodeRole:
 sandboxNode:
   # 2 MiB 页数，host-setup 写入 vm.nr_hugepages；orchestrator Pod 申请同等数量的 hugepages-2Mi。
   # 沙箱内存全部来自这个池：可容纳的沙箱数 ≈ hugepages × 2 MiB ÷ 每个沙箱内存（base 模板 512 MiB）。
-  # 默认值适配 D4ds_v6（16 GiB）：预留 6 GiB，约 12 个 512 MiB 沙箱；其余留给系统、orchestrator 与页缓存。
+  # 默认值适配 D4s_v6 和 D4ds_v6（16 GiB）：预留 6 GiB，约 12 个 512 MiB 沙箱；其余留给系统、orchestrator 与页缓存。
   # D8ds_v6（32 GiB）可用 8192。platform 会用 .env 的 SANDBOX_HUGEPAGES 覆盖。
   hugepages: 3072
   nbdsMax: 64
@@ -118,7 +118,7 @@ orchAutoscaler:
   minNodes: 2
   maxNodes: 3
   # 期望节点数 = ceil((沙箱内存需求 + headroomGiB) ÷ 单节点 hugepages)。
-  # 默认 6 GiB ≈ 一个 D4ds_v6 节点的沙箱容量：始终多留一个节点的余量，新节点就绪前（约 5 分钟）仍有地方放沙箱。
+  # 默认 6 GiB ≈ 一个 D4s_v6 节点的沙箱容量，为新节点就绪前的请求预留空间。
   headroomGiB: 6
   intervalSeconds: 20
   scaleDown:
@@ -133,6 +133,10 @@ orchAutoscaler:
 # Terraform 部署时由 infra 的 BUILD_POOL_AUTO_STOP_MINUTES 控制，以下各项均由 platform 注入。
 buildReaper:
   enabled: false
+  dashboardControl: false
+  location: ""
+  minCount: 1
+  maxCount: 1
   idleMinutes: 60
   schedule: "*/5 * * * *"
   clientId: ""
@@ -140,6 +144,11 @@ buildReaper:
   resourceGroup: ""
   clusterName: ""
   agentPool: build
+
+# Optional in-cluster health checks. The URL is held in a separate Kubernetes Secret.
+opsAlerts:
+  enabled: false
+  schedule: "*/5 * * * *"
 
 # ---- 集群内数据组件 ----
 clickhouse:

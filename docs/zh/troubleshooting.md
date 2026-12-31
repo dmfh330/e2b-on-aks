@@ -15,6 +15,15 @@ curl -s http://127.0.0.1:8080/nodes -H "X-Admin-Token: $ADMIN" | jq '.[] | {id, 
 
 ## 部署阶段
 
+可选功能请参阅[配置与回退](advanced.md)。Microsoft 登录失败时，核对 Web 回调地址、托管身份的联合凭据、租户和用户的应用角色。**Build window** 不可用时，核对 Container Apps 到 AKS 的网络、命名空间授权及最近一次回收任务。Webhook 长时间无通知时检查 `kubectl -n e2b get cronjob ops-monitor` 与近期任务。公开反馈请勿包含凭据、目录 ID 或接收地址。
+
+| 预检或部署问题 | 处理 |
+|---|---|
+| `SERVICE_CIDR` 或 `fixedClusterIPs` 报错 | 预留偏移 200–202，避开 DNS。升级前先核对已有 `vector`、`clickhouse`、`otel-collector` Service 的地址。 |
+| 节点一直处于 `restoring` | 查看 E2B 的 `statusOwner`、伸缩控制器日志和节点缩容保护。人工 standby 由持有者释放。排查 Kubernetes 写入故障期间保留保护。 |
+| 部署阶段返回非零 | 先停止，排除故障后重试对应阶段。旧 Terraform 输出可能仍然反映上一次部署。 |
+| 终端没有打印凭据 | 默认隐藏。请在可信终端只读取所需的具名输出，见[密钥轮换](operations.md#密钥轮换)。 |
+
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | `terraform init` 报 `403 AuthorizationFailure` | 存储账号被组织策略强制关闭公网，或刚分配的数据面角色尚未生效 | 见 deployment.md「组织策略关闭公网访问（全私网部署）」；角色生效可能需要 5 分钟 |
@@ -33,7 +42,7 @@ curl -s http://127.0.0.1:8080/nodes -H "X-Admin-Token: $ADMIN" | jq '.[] | {id, 
 | platform 报 `Unauthorized` / kubelogin 错误 | 未 `az login`，或部署者的 AKS RBAC Cluster Admin 角色尚未生效 | 重新 `az login`，等待几分钟后重试 |
 | Envoy 的 LoadBalancer Service 一直 `<pending>`，`Gateway` 的 `Programmed` 为 `False`（`AddressNotAssigned`） | 控制平面身份对公网 IP 所在 RG 没有权限，注解中的 RG/IP 名称错误，或该 IP 仍被其他 Service 占用。节点池扩缩容时偶尔出现 `412 PreconditionFailed`，云控制器会自动重试 | `kubectl -n envoy-gateway-system describe svc -l gateway.envoyproxy.io/owning-gateway-name=e2b` 查看事件，`kubectl -n e2b describe gateway e2b` 查看状态 |
 | db-migrator 报 `role "postgres" does not exist` | 上游迁移 `GRANT ... TO postgres`，Azure Flexible 没有该角色 | chart 中的 `ensure-postgres-role` 初始化容器会创建一个 NOLOGIN 的 `postgres` 角色；如果使用旧版 chart，需要手动执行一次 |
-| `deploy.sh` 报 `缺少配置文件 .env` 或 `XXX 未配置：.env 中缺少这一项` | 没有 `.env`，或它是从旧版 `.env.example` 复制的 | `cp .env.example .env` 后填写；已有 `.env` 时对照 `.env.example` 补齐缺少的键（可选项写 `""`） |
+| `deploy.sh` 报 `Missing .env`、缺少配置文件或配置项 | 没有 `.env`，或它是从旧版 `.env.example` 复制的 | 仅新建环境时复制 `.env.example`；已有 `.env` 时对照补齐缺少的键（可选项写 `""`） |
 | `deploy.sh` 报 `发现 N 个问题，部署未开始`，并列出若干 `✗` | `.env` 中的值不合格（格式、CIDR 重叠、节点数、规格受限、配额不足等），每一行给出了变量名和原因 | 按提示修改 `.env`，再运行 `scripts/deploy.sh check`，通过后再部署。「警告」下列出的项目不阻止部署 |
 | `deploy.sh` 报 `terraform/<模块>/terraform.tfvars 会覆盖 .env 中的配置` | 旧版本遗留的 tfvars 会覆盖 `.env` 的设置 | 把其中的值迁移到 `.env` 后删除这些文件 |
 | `deploy.sh` 报资源组已存在但不在 bootstrap state 中 | `RESOURCE_GROUP` 与他人或其他项目的资源组重名，或 `terraform/bootstrap/terraform.tfstate` 丢失 | 换一个资源组名；确属本部署时，从备份取回 `terraform/bootstrap/terraform.tfstate` 和 `terraform/backend.hcl`，见[换机器接管](backup.md#换机器接管) |

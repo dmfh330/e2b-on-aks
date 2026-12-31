@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["e2b==2.68.0"]
+# dependencies = ["e2b==2.68.1"]
 # ///
 """Build or launch the private, offline workload used to verify mining alerts."""
 

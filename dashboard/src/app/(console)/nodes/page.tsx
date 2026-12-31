@@ -18,6 +18,8 @@ import { StatusBadge } from "@/components/status-badge";
 import { UsageBar } from "@/components/usage-bar";
 import { api, useApi } from "@/lib/client/api";
 import { bytes, relative } from "@/lib/format";
+import { managedStandby } from "@/lib/node-capacity";
+import { useAccess } from "@/components/auth-gate";
 import type { E2BNode, NodeStatus } from "@/lib/types";
 
 // Keep in sync with the statuses allowed by /api/nodes/[id].
@@ -33,6 +35,7 @@ const TRANSITIONS: { status: NodeStatus; label: string; description: string; des
 ];
 
 export default function NodesPage() {
+  const { role } = useAccess();
   const { data, error, isLoading, mutate } = useApi<E2BNode[]>("/api/nodes");
   const [confirm, setConfirm] = useState<ConfirmSpec | null>(null);
 
@@ -69,6 +72,7 @@ export default function NodesPage() {
                       </TableCell>
                       <TableCell>
                         <StatusBadge status={n.status} />
+                        {managedStandby(n) && <div className="mt-1 text-xs text-muted-foreground">Owner: {n.statusOwner}</div>}
                         <div className="mt-1 text-xs text-muted-foreground">{relative(n.statusChangedAt)}</div>
                       </TableCell>
                       <TableCell className="text-xs">
@@ -80,6 +84,7 @@ export default function NodesPage() {
                         {n.sandboxStartingCount > 0 && (
                           <span className="text-muted-foreground"> (+{n.sandboxStartingCount})</span>
                         )}
+                        {!!n.outstandingWork && <div className="text-xs text-muted-foreground">Work holds: {n.outstandingWork}</div>}
                       </TableCell>
                       <TableCell className="text-right tabular-nums">
                         {n.createSuccesses} / <span className={n.createFails ? "text-destructive" : undefined}>{n.createFails}</span>
@@ -103,7 +108,7 @@ export default function NodesPage() {
                       </TableCell>
                       <TableCell>
                         <DropdownMenu>
-                          <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="Actions" />}>
+                            <DropdownMenuTrigger disabled={role === "Viewer" || managedStandby(n)} render={<Button variant="ghost" size="icon-sm" aria-label="Actions" />}>
                             <MoreHorizontal />
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end">

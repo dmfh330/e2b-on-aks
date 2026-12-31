@@ -51,6 +51,29 @@ run "default_nat" {
   }
 }
 
+run "zonal_cluster" {
+  command = plan
+  variables {
+    aks_availability_zones = ["1", "2", "3"]
+    system_pool            = { vm_size = "Standard_D4as_v6", min_count = 3, max_count = 4 }
+    orchestrator_pool      = { vm_size = "Standard_D4s_v6", min_count = 3, max_count = 4 }
+  }
+  assert {
+    condition = alltrue([
+      for zones in [azurerm_kubernetes_cluster.main.default_node_pool[0].zones,
+        azurerm_kubernetes_cluster_node_pool.orchestrator.zones,
+      azurerm_kubernetes_cluster_node_pool.builder.zones] : toset(zones) == toset(["1", "2", "3"])
+    ])
+    error_message = "Apply the declared availability zones to all pools."
+  }
+}
+
+run "reject_insufficient_zone_coverage" {
+  command = plan
+  variables { aks_availability_zones = ["1", "2", "3"] }
+  expect_failures = [var.aks_availability_zones]
+}
+
 run "reserve_lb_ip" {
   command = plan
   variables { egress_migration = true }

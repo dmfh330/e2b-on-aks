@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["e2b==2.68.0"]
+# dependencies = ["e2b==2.68.1"]
 # ///
 """在专用沙箱产生两条 UDP 流，从其节点防火墙取真实判定并验收 Egress review。"""
 

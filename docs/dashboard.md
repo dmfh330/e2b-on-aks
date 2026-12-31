@@ -6,24 +6,51 @@ This is the management console built for E2B on AKS. The code is in `dashboard/`
 
 | Page | Content | Actions |
 |---|---|---|
-| Overview | API health, node count, number of running/paused sandboxes, number of templates, and the distribution of sandboxes across orchestrator nodes | — |
+| Overview | API health, ready nodes, estimated sandbox headroom, running/paused counts, templates, per-node usage and the last hour of team concurrency and start rate | — |
 | Quickstart | Examples for calling this deployment with curl, E2B CLI, the Python SDK and the JavaScript SDK: first the environment variables (API URL, domain, plus `E2B_SANDBOX_URL` in no-domain mode, filled in automatically for the current deployment; the API key is a placeholder), then code in tabs for steps such as create, list, query, extend timeout, read and write files, pause/resume and destroy. The template can be switched in the upper right corner (default `base`), and the template name in the examples changes with it. Code blocks have syntax highlighting (following the light/dark theme) and can be copied with one click. See [Quickstart page](#quickstart-page) below | Read-only |
 | Sandboxes | All running and paused sandboxes. The **Source template** column shows the name and ID of the source template and can be searched by either; the ID is still shown when the name cannot be resolved. The list also shows the node, size and start/expiry time, and highlights suspected mining and suspected public network scans separately. Click a Sandbox ID to see the evidence that triggered it. | Pause, kill |
 | Sandbox detail | State, template, node, envd version, start/expiry time, disk size, metadata; **Abuse monitoring** shows the independent verdicts and evidence for mining and public network scans; three time-series charts for CPU, memory (Used / Cache, with Total as a dashed reference line) and disk (over the sandbox's whole lifetime); three host-side time-series charts for disk throughput (Disk throughput), disk request count (Disk operations) and network throughput (Network throughput); sandbox logs (filter by level, keyword search, page backward, refreshed every 10 seconds while running). See [Observability page and sandbox detail page](#observability-page-and-sandbox-detail-page) below | Read-only |
 | Observability | Overview, Sandboxes, Lifecycle, Host, Services, Logs, Network, Egress review, Storage. View sandbox and service telemetry, and trace egress audit records by destination and complaint time; filter conditions are kept in the URL. See [Observability page and sandbox detail page](#observability-page-and-sandbox-detail-page) below | Read-only |
-| Nodes | Orchestrator nodes discovered by the API: state, version, sandbox count, successful/failed creations, CPU/memory/hugepages | Set to ready / standby / draining |
+| Nodes | Orchestrator state, standby owner, outstanding work, version, creation counts and resource usage | Set ready / standby / draining on nodes without a standby owner |
 | Templates | Templates available to the team, build status, size, spawn count | — |
 | Azure Resources | The AKS cluster and each node pool (VM size, node count, autoscaling range, power state), and all resources in the resource group: filtered in groups by resource type (default "All"), with the official Azure icon for each type; the external-link icon after a resource name opens that resource's Azure portal page in a new window | — |
 | Database | The "Database" menu group in the sidebar lists all tables and views in the E2B PostgreSQL by schema; the "All tables" page shows the type, column count, row count and comment for each table. Opening a table gives two tabs, Data and Structure. See [Database page](#database-page) below | Read-only: search, filter, sort, page, view row details |
 
 Data refreshes automatically every 10 seconds by default (5 seconds for the metrics of a running sandbox on its detail page, 30 seconds for templates, 60 seconds for Azure resources; database table data does not refresh automatically, the table list every 30 seconds). All UI text is in English (see the language requirements in `AGENTS.md` at the repository root).
 
+## Screenshots
+
+The following screens use synthetic data from the [local capture script](../scripts/capture-dashboard.py). See the [field reports](reports/README.md) for measurements.
+
+![Overview with two ready hosts, remaining sandbox memory and the last hour of usage](/screens/overview.png)
+
+<details>
+<summary>Nodes, Sandboxes, Observability and Sandbox detail</summary>
+
+![Orchestrators and available hugepages](/screens/nodes.png)
+
+![Sandboxes and abuse monitoring](/screens/sandboxes.png)
+
+![Team activity and per-sandbox metrics](/screens/observability.png)
+
+![Sandbox resource history](/screens/detail.png)
+
+![Entra administrator build controls](/screens/build-window.png)
+
+</details>
+
+### Reading sandbox capacity
+
+**Est. headroom** sums the remaining hugepage capacity across `ready` orchestrators. For each node the Dashboard subtracts the larger of allocated sandbox memory and used plus reserved hugepages. The smaller caption shows the largest single-node remainder, since a sandbox must fit on one host. An incomplete sample displays **Unknown**. The estimate excludes CPU, concurrency and placement constraints. It covers all nodes discovered by E2B, including any temporary pools.
+
+Overview warns when fewer than two nodes are ready or no ready node has room for 512 MiB. These are live indicators in the UI. The separate Azure Monitor alerts are described in [Operations](operations.md#alerts). Team charts update every 30 seconds; the capacity table updates every 10 seconds. **Nodes** disables changes for a standby with a recorded owner. The server rechecks the node before writing and returns HTTP 409 on a conflicting standby. Allow the controller or operator that initiated maintenance to release it.
+
 ## Architecture
 
 ```
 Browser ──HTTPS──► Azure Container Apps (Next.js, public ingress)
-  │  Authorization: Bearer <DASHBOARD_TOKEN>        │
-  │                                                 ├─ src/proxy.ts: validates the token for /api/*
+  │  Shared credential or Entra session             │
+  │                                                 ├─ Proxy and route-level permission checks
   │                                                 ├─ E2B API (via the VNet internal LB; X-Admin-Token: /nodes…; X-API-Key: /v2/sandboxes…)
   │                                                 ├─ Azure Resource Manager (managed identity, resource group Reader)
   │                                                 ├─ E2B PostgreSQL (read-only session, Database page)
@@ -32,28 +59,32 @@ Browser ──HTTPS──► Azure Container Apps (Next.js, public ingress)
 
 - **Frontend and backend are one Next.js application** (App Router), with the code in `dashboard/`. **Bun** is used for dependency management and as the runtime; the UI uses **shadcn/ui** (base-nova style, based on Base UI) + Tailwind CSS 4.
 - **BFF pattern**: the browser only accesses the same-origin `/api/*`, and the server then calls the E2B API and Azure ARM. The E2B admin token, team API key and Azure credentials exist only on the server (Container App secrets and managed identity) and are never sent to the browser.
-- **Management operations use only the public E2B API**; no E2B code is modified and the cluster is not accessed directly. The Database page connects directly to E2B's PostgreSQL, but **read-only** (see below), and never writes to the database.
+- Sandbox and node administration use the public E2B API. The optional **Build window** uses only the ConfigMaps in a dedicated namespace through the AKS API. Database browsing is read-only and restricted to administrators.
 
 ### Authentication
 
-The entire dashboard is authenticated with **one token** (`DASHBOARD_TOKEN`):
+Choose one mode. [Microsoft Entra sign-in](advanced.md#microsoft-entra-sign-in) uses assigned Viewer, Operator and Administrator roles and a server-issued session cookie. Entra mode disables the shared credential. Writes are checked against the configured HTTPS origin. The server rechecks authentication and role in the API route wrapper before accessing data.
+
+In the default **shared-token mode** (`DASHBOARD_AUTH_MODE=token`), anyone holding `DASHBOARD_TOKEN` has Administrator access to the enabled features. Build control requires Entra.
 
 1. Opening the dashboard takes you to `/login`, where you enter the token. The frontend first uses it to request `/api/session` for validation, and stores it in the browser's localStorage if that succeeds.
 2. After that, `src/lib/client/api.ts` adds `Authorization: Bearer <token>` to every frontend API request.
-3. The server-side `src/proxy.ts` (Next.js 16 middleware) intercepts all `/api/*` requests and validates the token with a constant-time comparison. Only `/api/healthz` (probe) does not require a token.
+3. `src/proxy.ts` checks the shared token with a constant-time comparison. Only `/api/healthz` and `/api/auth-mode` are public API routes.
 4. On a 401 the frontend clears the token and returns to the login page; "Sign out" in the sidebar also clears the token.
 5. After the same source IP submits a wrong token 20 times within 5 minutes, 429 is returned. Failed logins and write operations (pause, kill, node state) are logged as JSON lines (`audit` field, including source IP and path, not the token) and can be queried in Log Analytics. The counter is in memory and is cleared after the app scales to zero or restarts.
 
 All responses carry CSP, HSTS, `X-Frame-Options: DENY`, `nosniff` and `Referrer-Policy` headers (`next.config.ts`). Referencing resources from external origins in a page requires a matching CSP change.
 
-The pages themselves (HTML/JS) are static assets and contain no data; all data must be fetched through `/api/*` with the token.
+The pages themselves contain no deployment data. The browser retrieves data through authenticated `/api/*` requests. Entra sign-in uses `/auth/sign-in` and `/auth/callback`.
 
 ### API
 
 | Method | Path | Upstream calls |
 |---|---|---|
 | GET | `/api/healthz` | — (no token required) |
-| GET | `/api/session` | — (validates the token, 204) |
+| GET | `/api/auth-mode` | Returns the configured login method, no credentials |
+| GET / DELETE | `/api/session` | Validate (204), return role and mode with `?details=1`, or clear the local session |
+| GET / POST | `/api/build-window` | Read controller reports; Entra administrators can submit time-limited requests with a resource version. See [build windows](advanced.md#build-windows). |
 | GET | `/api/overview` | `GET /health`, `/nodes`, `/v2/sandboxes`, `/v2/templates` |
 | GET | `/api/sandboxes` | `GET /v2/sandboxes?state=running,paused` (paged) + `GET /nodes/{id}/sandboxes` for each node to label the node (each node's result is cached for 15 seconds, template aliases for 30 seconds); adds `miningAssessment` and `scanAssessment` |
 | POST | `/api/sandboxes/{id}/pause` | `POST /sandboxes/{id}/pause` |
@@ -219,7 +250,8 @@ The dashboard is the 4th stage of `scripts/deploy.sh`, and `scripts/deploy.sh` (
 
 ```bash
 scripts/deploy.sh dashboard   # requires infra and platform to be deployed
-scripts/deploy.sh output      # prints the dashboard address and login token
+scripts/deploy.sh output      # prints the Dashboard URL
+terraform -chdir=terraform/dashboard output -raw dashboard_token  # token mode, private terminal only
 ```
 
 `terraform/dashboard` reads the remote state of infra and platform (resource group, region, AKS name, E2B API address, admin token, team API key), as well as `PG_CONNECTION` from `.env` (passed in by `scripts/deploy.sh` through `TF_VAR_postgres_connection_string`), and creates:
@@ -245,12 +277,14 @@ Bun 1.5 AOT compilation (`bun compile`) is not used for now. Measured on 2026-12
 
 | Variable | Default | Description |
 |---|---|---|
-| `DASHBOARD_TOKEN` | `""` | Login token. If left empty, Terraform generates a 40-character random string (see `scripts/deploy.sh output`); a custom value needs at least 16 visible ASCII characters |
+| `DASHBOARD_AUTH_MODE` / `DASHBOARD_ENTRA_ROLES` | `token` / `""` | Select `entra` and provide a GUID-to-role JSON map to enable single-tenant sign-in. See [directory permissions and rollback](advanced.md#microsoft-entra-sign-in). |
+| `DASHBOARD_TOKEN` | `""` | In token mode Terraform generates a 40-character random string if empty. A custom value needs at least 16 visible ASCII characters. Leave empty for Entra. |
+| `DASHBOARD_BUILD_CONTROL` | `false` | Optional, requires Entra and the in-cluster reaper. Starting or extending a window can incur compute charges. |
 | `DASHBOARD_MIN_REPLICAS` | `0` | Allows scaling to zero when there are no HTTP requests; set to `1` to keep it always on |
 | `DASHBOARD_POSTGRES_MODE` | `nat` | `nat` relies on a fixed NAT egress; `private` means private access has been verified; `disabled` turns off the direct Database connection. This option does not create a database private endpoint |
 | `DASHBOARD_ALLOWED_IP_RANGES` | `""` | Comma-separated public IPv4 CIDRs; when set, only these sources can access (Container Apps ingress IP restrictions). Empty means sources are not restricted; the token is still required |
 
-After changing them, run `scripts/deploy.sh dashboard` to apply.
+After changing them, run `scripts/deploy.sh dashboard` to apply. `terraform_data.secret_revision` changes the opaque `CONFIG_REVISION` value in the container template when an injected secret changes. This creates a new revision even with an unchanged image. See [secret rotation](operations.md#secret-rotation).
 
 The Container App runs at most 1 replica and is woken by requests through the [Container Apps default HTTP scale rule](https://learn.microsoft.com/azure/container-apps/scale-app). Old `.env` files that do not set this also default to scale-to-zero, so the first visit after the next deployment may be a cold start, and short-lived in-process caches are rebuilt. Set it to `1` if you need to avoid cold starts. Continuous browser refreshes or external health checks extend the active time. For verification, close the page and external polling, wait for the replicas to drop to 0, then request `/api/healthz` to verify wake-up and log in to query sandboxes; scaling to zero does not affect AKS node collection.
 
@@ -278,7 +312,10 @@ Single requests are essentially the same with both sizes; the time is mainly spe
 
 | Variable | Source |
 |---|---|
-| `DASHBOARD_TOKEN` | secret `dashboard-token` |
+| `DASHBOARD_TOKEN` | secret `dashboard-token` in token mode only |
+| `DASHBOARD_AUTH_MODE`, `DASHBOARD_BUILD_CONTROL` | Terraform feature settings |
+| `DASHBOARD_ENTRA_TENANT_ID`, `DASHBOARD_ENTRA_CLIENT_ID`, `DASHBOARD_ORIGIN`, `DASHBOARD_SESSION_KEY` | Entra only: AKS tenant, managed app registration, canonical HTTPS origin and session key secret |
+| `AKS_SERVER`, `AKS_CA_B64` | Only with build control: cluster endpoint and CA for the managed identity client |
 | `E2B_API_URL` | platform output `api_internal_url`: the API's internal load balancer; server-side calls go over the VNet |
 | `E2B_PUBLIC_API_URL`, `E2B_DOMAIN` | platform outputs `api_url`, `domain`, used for page display and example code |
 | `E2B_SANDBOX_URL` | platform output `sandbox_url`, injected only in no-domain mode, used when the Quickstart page generates examples |
@@ -409,4 +446,4 @@ Adding a new page usually only requires:
 | Observability reports `ClickHouse: ... Authentication failed` | The ClickHouse Pod has not loaded the new user configuration: `kubectl -n e2b rollout restart statefulset/clickhouse` |
 | Services tab is empty | Check `kubectl -n e2b logs deploy/otel-collector` for errors from the `clickhouse/otel` exporter; service metrics are reported about once a minute, so wait a few minutes right after deployment |
 | Azure resources page reports 403 | Right after deployment the Reader role may still be taking effect (a few minutes) |
-| Login always says `Invalid token` | Use `scripts/deploy.sh output` to see the current token; after changing `.env`, re-run `scripts/deploy.sh dashboard` |
+| Login always says `Invalid token` | Use the named `dashboard_token` output in a private terminal. After editing `.env`, run `scripts/deploy.sh dashboard` and check that the new revision is ready. |

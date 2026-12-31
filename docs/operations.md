@@ -22,12 +22,14 @@ Sandboxes are Firecracker processes on the host, not Pods. The orchestrator Daem
 
 **Scale-out**: only rising demand increases the placeholder replicas; registering extra nodes does not automatically require more placeholders. The actual replica count is `max(desired, min(current replicas, active + draining, pool maximum))`, which keeps existing placeholders during draining; the placeholder Deployment sets `maxSurge: 0` so upgrades don't request extra nodes. When scale-out is needed, a placeholder Pod is Pending and cluster-autoscaler starts scaling out. After the new node joins, node-prep reserves hugepages and restarts kubelet, and the orchestrator is discovered by the api automatically after downloading artifacts. Measured on 2026-12-18, it took about 117 seconds from the AKS `TriggeredScaleUp` to the API confirming the third node ready (see [Scale-out under real load](reports/multinode-eastus2.md#scale-out-under-real-load)).
 
-**Scale-down** (never interrupts running sandboxes):
+**Scale-down and recovery**:
 
 1. After the node count has stayed above the desired value for `ORCH_AUTOSCALE_SCALE_DOWN_DELAY_MINUTES` (default 15 minutes), the controller picks the node with the fewest sandboxes and sets it to `standby` through the E2B admin API (owner `orch-autoscaler`). A `standby` node accepts no new sandboxes, existing sandboxes keep running, and it can be restored to `ready` at any time; the state is recorded locally in the orchestrator and survives orchestrator restarts. The node gets the annotation `e2b.dev/autoscaler-state=draining`. Only one node is scaled down at a time.
-2. After the sandboxes on the node end naturally (or are paused; snapshots are in Blob and can be resumed on other nodes), the controller removes the `scale-down-disabled` annotation, cordons the node, marks the placeholder Pod on it to be deleted first and reduces the replicas, and changes the annotation to `removing`.
+2. The controller needs two consecutive observations of its own `standby` with `sandboxCount`, `sandboxStartingCount` and `outstandingWork` all present and zero. It then cordons the node, removes `scale-down-disabled`, sets `removing`, lowers the placeholder's deletion cost and reduces replicas. It continues to check the owner, status and counts during handover.
 3. cluster-autoscaler finds the node idle for 10 minutes (`auto_scaler_profile.scale_down_unneeded` in infra) and deletes it. Once the node is handed to cluster-autoscaler, it is normally deleted in about 10 minutes.
-4. If demand rises in the meantime: the controller takes back `draining`/`removing` nodes directly (restores `ready`, uncordons, re-adds the protection annotation), which is faster than waiting for a new node. If sandboxes remain after `ORCH_AUTOSCALE_DRAIN_TIMEOUT_MINUTES` (default 75 minutes; base template sandboxes run for at most 1 hour), the drain is also reverted and a node is picked again later.
+4. If demand rises, available nodes fall below the minimum, the drain times out (75 minutes by default), or the handover checks fail, the controller first records `restoring` and `scale-down-disabled=true` in a version-checked Kubernetes write. Only after confirming protection can it release its own standby, clear the placeholder preference and uncordon the node. Interrupted operations retry after restart. A foreign standby stays protected until its owner acts. The controller skips nodes already marked for deletion.
+
+This mechanism covers cluster-autoscaler scale-in. OS reimaging, upgrades and host failure can still terminate sandboxes. Before the weekly maintenance window, pause new requests, let active sandboxes finish or pause them, check all three counters and verify recovery afterwards. See [AKS and node images](#aks-and-node-images).
 
 All state is recorded in node annotations, so the controller resumes after a restart. View the current state:
 
@@ -78,6 +80,8 @@ The two tables also contain per-sandbox limits such as `max_vcpu`, `max_ram_mb` 
 `api` and `client-proxy` are stateless and run 1 replica each by default to save cost (no PDB is created with a single replica, to avoid blocking node drains). When you need high availability, set `E2B_VALUES='{"api":{"replicas":2},"clientProxy":{"replicas":2}}'` in `.env`, then run `scripts/deploy.sh platform`; a PDB is created automatically when replicas are more than 1.
 
 ## Node maintenance: draining a sandbox node
+
+For pool-wide maintenance, pause user traffic and builds first. Check `sandboxCount`, `sandboxStartingCount`, `outstandingWork` and actual host placement before continuing. The [read-only verification commands](verification.md#read-only-checks-and-benchmark-reports) support pre-maintenance and recovery checks. Plan [availability-zone exercises](advanced.md#availability-zones-and-maintenance) separately.
 
 ```bash
 NODE=aks-orch-xxxxx-vmss000001
@@ -158,6 +162,8 @@ A component's [code origin and hosting location](architecture.md#component-owner
 Terraform and provider constraints are in each module's `versions.tf`, and the actual provider versions are locked by `.terraform.lock.hcl`. Documentation-only changes need no deployment. A Helm chart change reruns the existing migration, seed and template build hooks; this is separate from the `OnDelete` instance updates of `orchestrator` / `template-manager`.
 
 ### E2B version
+
+2026-12-25: compared runtime `124f055cb6` and E2B `3b5bddd7d9` with the published packages. Embed remains `v0.32.0` with envd `v0.10.0`. The verification scripts now pin Python SDK `2.68.1`. The JavaScript SDK and CLI targets are `2.68.0` and `2.26.2`. Check [release readiness](release.md) for the distinction between selected and field-tested versions.
 
 E2B service images and artifacts are pinned in `images` and `artifacts` in `charts/e2b/values.yaml`. To upgrade, first compare the upstream [Embed configuration on `main`](https://github.com/e2b-dev/runtime/blob/main/embed/kubernetes/kustomization.yaml) and the [release history](https://github.com/e2b-dev/runtime/releases), going by Embed's actual release tag, and check whether `E2B_VALUES` in `.env` overrides image versions. Check the new version's environment variables, migrations, template artifacts, Azure storage integration, and the APIs and metric definitions the Dashboard depends on, then update the version. Don't use a `main` commit hash as a release image tag.
 
@@ -291,6 +297,10 @@ After changing the node image or kernel, confirm that the upstream preflight sti
 
 ## Secret rotation
 
+Regular `apply` and `scripts/deploy.sh output` hide operator credentials. In a private terminal, `scripts/deploy.sh output --show-secrets` displays the SDK environment and, in token mode only, the Dashboard token. Keep terminal recordings, state and JSON outputs private. The E2B admin token requires a separate explicit Terraform query. Apply `platform` and `dashboard` once to mark legacy outputs sensitive.
+
+The Dashboard template includes an opaque `CONFIG_REVISION` value. Changing a referenced secret creates a new Container Apps revision without rebuilding the image. Check that the latest revision is ready, sign in and verify the affected data source. A secret change made outside Terraform still requires a revision restart or deployment.
+
 Passwords and tokens are generated by the `random_*` resources in `terraform/platform/main.tf`, written to Secrets in the `e2b` namespace, and injected into Pods as environment variables. Rotate with the deploy script, which reads all configuration from `.env`; **don't run `terraform apply -replace` directly**, which may revert `E2B_VALUES`, the team concurrency limit and so on to their defaults.
 
 ```bash
@@ -313,9 +323,9 @@ After a Secret changes, one `helm upgrade` runs (with hooks such as migrations, 
 
 ## Cost (eastus2, approximate on-demand prices)
 
-Estimated on 730 hours per month, four VMs and four 128 GiB Premium managed OS disks, a Dashboard active 30 hours on demand, and fully private access, the total is about **$818/month**. If build runs 30 hours per month, about **$644/month**. Neither includes external PostgreSQL, traffic, logs and other usage. See [the item-by-item comparison with official BYOC and the recalculation commands](cost.md#azure-usage-cost-estimate).
+For 730 hours, four VMs with 128 GiB Premium OS disks and 30 hours of Dashboard activity, budget **$795.28/month** with the default two private endpoints, **$817.68** with five, or **$643.38** with five and just 30 hours of build pool runtime. Add external PostgreSQL, traffic, logs and other usage. See [the cost model](cost.md#azure-usage-cost-estimate).
 
-The trade-offs of the low-cost defaults; for production, adjust them in `.env`:
+For a new production deployment, review the [production overrides](../examples/production.env.example). With multiple replicas, API, client-proxy and Vector use host spread preferences and a disruption budget of one available replica. Verify actual pod placement on separate system nodes. The scheduler can still colocate replicas. These budgets cover voluntary evictions; ClickHouse remains single-replica.
 
 | Trade-off | Impact | Production recommendation |
 |---|---|---|
@@ -353,6 +363,8 @@ If waiting for startup times out, check `status` first, then rerun `start`; a po
 
 ### Automatic build pool reaping
 
+The following describes CLI leases. Enabling [Dashboard build windows](advanced.md#build-windows) adds an independent lease and a second check before stopping. An active Dashboard window also blocks manual `stop --builds-paused`. Only explicit requests can start the build pool.
+
 After setting `BUILD_POOL_AUTO_STOP_MINUTES` (≥15, for example `60`) in `.env` and redeploying `infra` and `platform`, the following are created:
 
 - a managed identity `id-<prefix>-build-reaper`, a custom role with only cluster read and node pool read/write, and a federated credential for `system:serviceaccount:e2b:build-pool-reaper` (none of them billed);
@@ -381,9 +393,11 @@ Note:
 
 ## Offline checks
 
-`scripts/check.sh` runs all checks that don't depend on Azure or a cluster: Python tests (including internal documentation links), Terraform formatting, validation and tests, Helm lint, and Dashboard type checking, lint and unit tests. Run it before committing changes or deploying; GitHub Actions (`.github/workflows/check.yml`) runs the same script on push and PR.
+`REQUIRE_BUILD_TOOLS=1 scripts/check.sh` runs the CI checks without an Azure account: the public file list, ShellCheck, a gitleaks secret scan of the Git history and current files, Python tests (including documentation links), Terraform formatting, validation and mock tests, Helm lint and rendering, Dashboard lint, type checks, unit tests and the production Next.js build. Dependency installation can require internet access. Without the flag, missing Helm, Bun, ShellCheck or gitleaks skips the corresponding checks.
 
 ## Alerts
+
+The [operational webhook](advanced.md#operational-webhook) is independent of Azure Monitor. It reads E2B, autoscaler and ClickHouse signals in the cluster. Leave `OPS_ALERT_WEBHOOK_URL` empty to disable it.
 
 `ALERT_EMAIL` in `.env` is empty by default and no resources are created. After filling in an email address and running `scripts/deploy.sh infra`, one Action Group and the following alerts are created:
 
@@ -414,6 +428,6 @@ scripts/destroy.sh          # dashboard → platform → infra, keeps the state 
 scripts/destroy.sh --all    # also deletes the state account
 ```
 
-The script shows the subscription ID and asks you to type the resource group name to confirm; it stops if reading state fails, and doesn't skip a stage and continue deleting.
+The script checks the group, reads all three remote states and compares the subscription with nonempty infra state before the first deletion. `--all` also requires local bootstrap state. Confirm the resource group name. Any stage failure stops further deletions; completed deletions cannot be rolled back. For a **permanently unreachable** cluster, `--skip-unreachable-platform` skips Kubernetes cleanup after a second confirmation (`skip-<resource-group>`). State checks still apply. This leaves stale platform state if you keep the backend; reconcile it before reuse.
 
 This deletes all sandboxes, templates and snapshots, and they can't be recovered. Your own PostgreSQL isn't deleted; E2B's tables and data remain in it. When redeploying into the same database, migrations skip what has already run; if you need a brand new environment, empty the database manually first. The Azure DNS zone is deleted with infra; clean up the NS records in the parent domain manually.

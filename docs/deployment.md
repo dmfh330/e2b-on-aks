@@ -11,8 +11,8 @@ The deployment is organized by [component ownership](architecture.md#component-o
 | Azure CLI | `az login` completed, with an account that has Owner on the target subscription (role assignments need to be created) |
 | Terraform | ≥ 1.11 (the subnet NSGs use write-only arguments; verified with 1.17.3) |
 | kubelogin | ≥ 0.1 (AKS has local accounts disabled; kubectl / Terraform use it to obtain Entra ID tokens) |
-| kubectl, helm | For troubleshooting and verification |
-| Python 3.10+ and `uv` (optional) | To run `scripts/verify-multinode.py` |
+| Bash, kubectl, Python 3.10+ | Required by the deployment scripts. Use Linux or WSL with GNU tools. |
+| Helm, `uv`, `jq` | Chart checks, SDK verification and maintenance tasks |
 
 **Quota** (default deployment in eastus2; the default sizes are chosen as the "cheapest combination that works"):
 
@@ -39,6 +39,18 @@ scripts/deploy.sh check   # check only, no deployment
 
 **Every key in `.env.example` must be present in `.env`**; optional ones may be left empty (`""`). A variable of the same name already set in the environment takes precedence over `.env`.
 
+Start with `.env.example` and replace matching settings using the files below. These files contain **overrides**; `.env` remains the deployment file. The Bash scripts source it, so review changes before running them. Set `E2B_LANG=zh` in your shell for Chinese deployment messages.
+
+| Example | Use |
+|---|---|
+| [Evaluation](../examples/evaluation.env.example) | The four-node baseline. Use plain HTTP only for temporary tests with disposable data. |
+| [Production reference](../examples/production.env.example) | New clusters: two system nodes, replicated services, Standard tier, HA Redis, ZRS, alerts and restricted access. Supply DNS and network settings. Budget extra capacity and test failover. ClickHouse remains single-replica and the Dashboard uses a shared operator token. |
+| [Private data access](../examples/private-network.env.example) | Add to either example when the deployment host has private routes and DNS. SDK and Dashboard ingress remain public. |
+| [Entra roles](../examples/entra.env.example) | Optional single-tenant registration and per-user audit. Requires directory permissions. Review [build controls](advanced.md) before granting operator access. |
+| [Multiple zones](../examples/multi-zone.env.example) | New deployments only. Seven VMs minimum with three zones; confirm regional quota and costs first. |
+
+On existing environments, review `scripts/deploy.sh infra-plan` and the [operations guide](operations.md) before changing HA, storage, VM size or egress. See [costs](cost.md) before creating resources.
+
 | Variable | Default | Description |
 |---|---|---|
 | `AZURE_SUBSCRIPTION_ID` | — | Required, UUID |
@@ -49,6 +61,7 @@ scripts/deploy.sh check   # check only, no deployment
 | `DOMAIN` | `""` | For example `e2b.example.com`. If empty, `<ingressIP>.sslip.io` + HTTP is used |
 | `ACME_EMAIL`, `ACME_SERVER` | `""`, Let's Encrypt production | Used when `DOMAIN` is set |
 | `KUBERNETES_VERSION` | `1.37` | Must be a version supported by `az aks get-versions` in the region |
+| `AKS_AVAILABILITY_ZONES` | `""` | Optional for new clusters. Use 2–3 distinct zones, e.g. `1,2,3`. Raise both system and sandbox minimums to at least the zone count. |
 | `AKS_SKU_TIER` | `Free` | `Free` has no control plane SLA; `Standard` is recommended for production (about $73/month) |
 | `AKS_CILIUM_ENABLED` | `false` | `true` uses the AKS-managed Azure CNI Powered by Cilium data plane and network policy engine, keeping Overlay. Verify on a new cluster first; switching an existing cluster may recreate nodes or the cluster, so review the plan, and drain and back up before migrating. Enabling the engine does not create isolation rules automatically, nor does it replace the sandbox firewall on the host. |
 | `AKS_OUTBOUND_TYPE` | `userAssignedNATGateway` | By default AKS and the Dashboard share a NAT; `loadBalancer` uses separate static egress from a Standard LB. For existing deployments, follow the [phased switch](operations.md#switching-aks-egress) |
@@ -70,9 +83,12 @@ scripts/deploy.sh check   # check only, no deployment
 | `STORAGE_REPLICATION` | `LRS` | May be changed to `ZRS` for production. Some switches (such as LRS→GZRS) require recreating the account and lose all templates and snapshots; the deploy script rejects them outright |
 | `STORAGE_PUBLIC_NETWORK_ACCESS` | `true` | See "Organization policy disables public network access" below |
 | `STATE_PE_SUBNET_ID`, `STATE_PE_LOCATION`, `STATE_PE_DNS_ZONE_ID` | `""` | Private endpoint for the state account; set all three or leave all three empty |
-| `ALERT_EMAIL` | `""` | Recipient address for alerts; no alerts are created if empty, see [Alerts](operations.md#alerts) |
+| `ALERT_EMAIL` | `""` | Optional Azure Monitor [alerts](operations.md#alerts) |
+| `OPS_ALERT_WEBHOOK_URL` | `""` | Optional sensitive HTTPS receiver for the [operational CronJob](advanced.md#operational-webhook) |
 | `PG_CONNECTION` | — | Required, connection string of your own PostgreSQL; see below |
-| `DASHBOARD_TOKEN` | `""` | Dashboard sign-in token, generated automatically if empty; see [dashboard.md](dashboard.md#configuration-env) |
+| `DASHBOARD_TOKEN` | `""` | Generated automatically in shared-token mode. Leave empty for Entra. |
+| `DASHBOARD_AUTH_MODE`, `DASHBOARD_ENTRA_ROLES` | `token`, `""` | Use `entra` with a JSON map of user/group object IDs to roles. See [sign-in](advanced.md#microsoft-entra-sign-in). |
+| `DASHBOARD_BUILD_CONTROL` | `false` | Enable [build windows](advanced.md#build-windows) for Entra administrators after configuring the reaper. |
 | `DASHBOARD_MIN_REPLICAS` | `0` | Scales to zero when idle; the first HTTP request may cold start. Set to `1` to restore a single always-on replica |
 | `DASHBOARD_POSTGRES_MODE` | `nat` | `nat` requires the Dashboard to have a fixed NAT egress; before removing the NAT, choose `private` (private network verified) or `disabled` (only turns off the direct Database connection). Does not change the AKS PostgreSQL configuration |
 | `DASHBOARD_ALLOWED_IP_RANGES` | `""` | Public CIDRs allowed to access the dashboard, comma-separated; empty means no restriction |
@@ -80,11 +96,13 @@ scripts/deploy.sh check   # check only, no deployment
 
 ### Pre-deployment checks
 
-Every run of `scripts/deploy.sh` (including `check`) first performs the following checks. **If any item fails, it lists all problems and exits**; fix `.env` and run again:
+`scripts/deploy.sh check` runs the preflight checks without creating resources. Deployment stages check their prerequisites before applying changes. `output` only reads existing outputs, and `check-egress` checks routing separately.
 
 - **Tools**: `terraform`, `az`, `kubelogin`, `kubectl`, `python3`, and `az login` completed.
 - **Offline checks**: every key is defined, required items are non-empty and no `<...>` placeholders remain; format of UUIDs, region names, resource group names, domain, email, Kubernetes version, node counts, enum values and booleans; CIDR containment and overlap; valid JSON; `PG_CONNECTION` format (a warning if `sslmode` is missing).
-- **Online checks (read-only)**: the subscription is accessible and enabled; the region is valid; the resource providers `Microsoft.ContainerService`, `Compute`, `Network`, `Storage`, `Cache`, `ManagedIdentity`, `App`, `OperationalInsights` and `ContainerRegistry` are registered (the last three are used by the Dashboard); the Kubernetes version is available; the VM sizes exist and are not restricted for this subscription, the system pool meets 4 vCPU / 16 GiB, and hugepages don't exceed half the memory; insufficient quota calculated at `MIN_COUNT` is an error, insufficient at `MAX_COUNT` is a warning; it is an error if the resource group already exists but is not managed by this deployment, or is in a different region; the resource group in `backend.hcl` matches `RESOURCE_GROUP`; the private endpoint subnet and DNS zone exist; a warning if the PostgreSQL host name doesn't resolve.
+- **Service addresses**: `SERVICE_CIDR` must accommodate offsets 200–202 for Vector, ClickHouse and OTel. You can supply explicit `E2B_VALUES.fixedClusterIPs` on initial installation. Addresses must be distinct and usable in that subnet, excluding its first service address and `DNS_SERVICE_IP`. Preserve existing Service IPs on upgrades.
+- **Online checks (read-only)**: subscription, region, provider registration, resource group ownership and region, `backend.hcl`, private endpoint subnet and DNS zone. An unresolved PostgreSQL host generates a warning.
+- **Compute checks** (`check`, `infra-plan`, `infra`, `all`): check Kubernetes availability for new clusters, SKU restrictions, system pool size and hugepage capacity. For each family and regional vCPUs, compare free quota with the increase required beyond already running nodes of the same pool and SKU. VM rotation budgets for an additional pool. Stopped pools receive no credit. Insufficient quota for minimum capacity blocks deployment; insufficient quota for maximum capacity issues a warning. `bootstrap`, `platform` and `dashboard` skip this check. Quota does not guarantee regional stock.
 - **Authentication method checks (read-only)**: PostgreSQL password authentication and Redis access keys are still Enabled. E2B can only connect to these two with a password and a key; if organization policy has disabled them, a warning is shown and nothing is modified. The PostgreSQL server is taken from `POSTGRES_SERVER_ID`, or looked up in the subscription by the host name in the connection string if not set; skipped for Redis on a first deployment, when it doesn't exist yet.
 
 `scripts/destroy.sh` also reads `.env` and runs the offline checks.
@@ -139,7 +157,7 @@ docker run --rm -e PGSSLROOTCERT=system postgres:19.0-alpine \
 ```bash
 scripts/deploy.sh            # same as running bootstrap, infra, platform, dashboard in order
 scripts/deploy.sh infra      # run only one stage
-scripts/deploy.sh output     # read-only: print access information for the deployed environment (API URL, API key, SDK environment variables, kubeconfig command, dashboard URL and token); no checks and no resource changes
+scripts/deploy.sh output     # API URL, kubeconfig command, SDK setup command and Dashboard URL
 ```
 
 | Stage | Duration | Contents |
@@ -161,7 +179,7 @@ scripts/deploy.sh dashboard
 scripts/deploy.sh check-egress # read-only check of the actual AKS egress, subnet NAT and LB rules in Azure (run after Envoy is installed)
 ```
 
-Every stage first completes all checks, then converts `.env` into `TF_VAR_*` for Terraform (see `export_tf_vars` in `scripts/lib/env.sh` for the conversion logic). Bypassing the script to run `terraform apply` directly is not recommended, since you get no checks and have to export the variables yourself.
+Each stage runs the applicable checks and exports `TF_VAR_*` from `.env` via `export_tf_vars` in `scripts/lib/env.sh`. Run `scripts/deploy.sh output --show-secrets` only in a private terminal to display the SDK environment and, in shared-token mode, Dashboard token. To retrieve a single value, use a named Terraform output. Keep the display out of logs and screen recordings.
 
 **Upgrading from earlier versions (Dashboard joins the VNet)**: the Dashboard's Observability page reads ClickHouse through the VNet, so infra adds the `snet-dashboard` subnet (`SUBNET_DASHBOARD_CIDR` in `.env`, default `10.40.10.0/27`, at least /27, not overlapping other subnets), and platform adds a ClickHouse internal load balancer and a read-only account. Upgrade in the order infra → platform → dashboard. Adding a subnet to the Container Apps environment **recreates the environment**, so the dashboard URL (`*.azurecontainerapps.io`) changes; run `scripts/deploy.sh output` to see the new URL. The sign-in token stays the same.
 

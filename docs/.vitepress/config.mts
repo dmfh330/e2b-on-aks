@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig, type DefaultTheme, type MarkdownOptions } from 'vitepress'
-import { withMermaid } from 'vitepress-plugin-mermaid'
+import { MermaidMarkdown, MermaidPlugin } from 'vitepress-plugin-mermaid'
 
 const docsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const repoDir = path.dirname(docsDir)
@@ -16,6 +16,7 @@ const slugify = (title: string) =>
 type MarkdownIt = Parameters<NonNullable<MarkdownOptions['config']>>[0]
 
 function repoMarkdown(md: MarkdownIt) {
+  MermaidMarkdown(md, {})
   md.core.ruler.push('repo-markdown', (state) => {
     const tokens = state.tokens
     // The "English | 简体中文" line is for GitHub readers; the site has its own language menu.
@@ -51,6 +52,7 @@ const sections: { text: Labels; items: [link: string, text: Labels][] }[] = [
       ['quickstart', ['Quickstart', '快速开始']],
       ['deployment', ['Deployment', '部署']],
       ['verification', ['Multi-node verification', '多节点验收']],
+      ['release', ['Release readiness', '发布准备']],
     ],
   },
   {
@@ -65,6 +67,7 @@ const sections: { text: Labels; items: [link: string, text: Labels][] }[] = [
     text: ['Operate', '运维'],
     items: [
       ['operations', ['Operations', '运维手册']],
+      ['advanced', ['Optional controls', '可选运维功能']],
       ['dashboard', ['Dashboard', 'Dashboard']],
       ['backup', ['Backup and recovery', '备份与恢复']],
       ['troubleshooting', ['Troubleshooting', '故障排查']],
@@ -107,9 +110,11 @@ function theme(lang: 0 | 1): DefaultTheme.Config {
   }
 }
 
-export default withMermaid(
-  defineConfig({
+export default defineConfig(
+  {
     title: 'E2B on AKS',
+    // Keep the plugin's virtual config. The theme loads the component only on pages with diagrams.
+    vite: { plugins: [{ ...MermaidPlugin(), transform: undefined }] },
     // GitHub Pages serves a project site below /<repository>/.
     base: `${process.env.DOCS_BASE ?? ''}/`,
     cleanUrls: true,
@@ -147,5 +152,5 @@ export default withMermaid(
         },
       },
     },
-  }),
+  },
 )

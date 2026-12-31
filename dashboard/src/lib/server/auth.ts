@@ -1,7 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 
-// The dashboard's only credential: DASHBOARD_TOKEN. The browser sends it on every /api/* request as
-// Authorization: Bearer <token>; src/proxy.ts verifies it.
+// Shared token mode only. Entra uses a short-lived, server-issued cookie.
 
 const digest = (s: string) => createHash("sha256").update(s).digest();
 

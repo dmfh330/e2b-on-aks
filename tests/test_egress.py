@@ -53,6 +53,18 @@ class EgressTest(unittest.TestCase):
             self.assertNotEqual(p.returncode, 0, ports)
             self.assertIn('AKS_LB_OUTBOUND_PORTS', p.stderr)
 
+    def test_service_cidr_and_dns(self):
+        opts = dict(SERVICE_CIDR='10.98.0.0/16', DNS_SERVICE_IP='10.98.0.10')
+        p = self.validate(**opts)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        for change in ({'DNS_SERVICE_IP': '10.98.0.201'}, {'DNS_SERVICE_IP': '10.98.0.1'},
+                       {'SERVICE_CIDR': '10.98.0.0/25'},
+                       {'E2B_VALUES': '{"fixedClusterIPs":{"vector":"10.96.0.200"}}'},
+                       {'E2B_VALUES': '{"fixedClusterIPs":{"vector":"10.98.0.201"}}'}):
+            p = self.validate(**(opts | change))
+            self.assertNotEqual(p.returncode, 0, change)
+            self.assertIn('SERVICE_CIDR', p.stderr)
+
     def test_incremental_cost(self):
         def monthly(*args):
             output = subprocess.check_output([sys.executable, 'scripts/estimate-azure-cost.py',
@@ -70,15 +82,20 @@ class EgressTest(unittest.TestCase):
             return float(result.splitlines()[-1].split('|')[2])
 
         # Dashboard 按 0.25 vCPU / 0.5 GiB 计（2026-12-20 起）。
-        self.assertEqual(local_cost(), 817.68)
+        self.assertEqual(local_cost(), 795.28)
+        self.assertEqual(local_cost('--state-pe'), 809.88)
+        self.assertEqual(local_cost('--postgres-pe'), 803.08)
+        self.assertEqual(local_cost('--state-pe', '--postgres-pe'), 817.68)
+        self.assertEqual(local_cost('--private-access'), 817.68)
+        self.assertEqual(local_cost('--private-access', '--build-hours', '30', '--lb-egress'), 610.53)
         self.assertEqual(local_cost('--d4s-orch'), local_cost())
-        self.assertEqual(local_cost('--existing-pvc'), 816.81)
-        self.assertEqual(local_cost('--existing-pvc', '--build-hours', '30'), 642.51)
+        self.assertEqual(local_cost('--private-access', '--existing-pvc'), 816.81)
+        self.assertEqual(local_cost('--private-access', '--existing-pvc', '--build-hours', '30'), 642.51)
         # 全私网之前的历史口径保持不变：两个私有终结点加一个 DNS 区为 $15.10。
         self.assertEqual(local_cost('--no-private-access'), 802.58)
         self.assertEqual(local_cost('--existing-pvc', '--no-private-access'), 801.71)
         self.assertEqual(local_cost('--existing-pvc', '--d4ds-orch', '--keep-warm', '--no-private-access'), 876.00)
-        self.assertAlmostEqual(local_cost() - local_cost('--no-private-access'), 15.10)
+        self.assertAlmostEqual(local_cost('--private-access') - local_cost('--legacy-state-only'), 15.10)
         # 常驻比按需 30 小时多 700 小时空闲费：700 × 3600 × (0.25 + 0.5) × 0.000003。
         self.assertAlmostEqual(local_cost('--keep-warm') - local_cost(), 5.67, places=2)
 
@@ -127,5 +144,5 @@ class AzureRoutingTest(unittest.TestCase):
 
     def test_inbound_ip_not_accepted_for_egress(self):
         self.rule['frontendIPConfigurations'][0]['id'] = 'in'
-        with self.assertRaisesRegex(ValueError, '独立公网 IP'):
+        with self.assertRaisesRegex(ValueError, 'dedicated|独立公网 IP'):
             check(self.env, self.az)

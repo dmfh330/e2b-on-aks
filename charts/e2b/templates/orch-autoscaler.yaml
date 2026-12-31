@@ -111,6 +111,7 @@ spec:
             - { name: SCALE_DOWN_DELAY_MINUTES, value: {{ .scaleDown.delayMinutes | quote }} }
             - { name: DRAIN_TIMEOUT_MINUTES, value: {{ .scaleDown.drainTimeoutMinutes | quote }} }
             - { name: INTERVAL_SECONDS, value: {{ .intervalSeconds | quote }} }
+            - { name: REPORT_HEARTBEAT, value: {{ $.Values.opsAlerts.enabled | quote }} }
           resources:
             requests: { cpu: 10m, memory: 32Mi }
             limits: { memory: 128Mi }
@@ -148,6 +149,12 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [list, patch]
+  {{- if $.Values.opsAlerts.enabled }}
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [e2b-ops-state]
+    verbs: [patch]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

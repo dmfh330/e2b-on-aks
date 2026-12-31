@@ -11,8 +11,8 @@
 | Azure CLI | 已 `az login`，账号对目标订阅有 Owner（需要创建角色分配） |
 | Terraform | ≥ 1.11（子网 NSG 使用只写参数；验证使用 1.17.3） |
 | kubelogin | ≥ 0.1（AKS 关闭了本地账号，kubectl / Terraform 通过它获取 Entra ID 令牌） |
-| kubectl、helm | 排障与验证用 |
-| Python 3.10+ 与 `uv`（可选） | 运行 `scripts/verify-multinode.py` |
+| Bash、kubectl、Python 3.10+ | 部署脚本必需。建议使用带 GNU 工具的 Linux 或 WSL。 |
+| Helm、`uv`、`jq` | Chart 检查、SDK 验收和运维用 |
 
 **配额**（eastus2 默认部署，默认规格已按“能跑通的最便宜组合”选择）：
 
@@ -39,6 +39,18 @@ scripts/deploy.sh check   # 只检查，不部署
 
 `.env.example` 中的**每个键都必须出现在 `.env` 中**，可选项可以留空（`""`）。已在环境变量中设置的同名变量优先于 `.env`。
 
+先复制 `.env.example`，再参考下列文件替换对应设置。这些文件只含**差异项**，部署配置仍统一保存在 `.env` 中。Bash 脚本会加载并执行该文件，运行前请检查内容。在终端设置 `E2B_LANG=zh` 可切换为中文部署提示。
+
+| 示例 | 用途 |
+|---|---|
+| [体验配置](../../examples/evaluation.env.example) | 默认四台节点。HTTP 仅用于临时测试和可丢弃的数据。 |
+| [生产参考](../../examples/production.env.example) | 新集群：双 system 节点、服务多副本、Standard 控制面、Redis 高可用、ZRS、告警和入口限制。需要填写 DNS 和网络设置，另计容量费用并验证故障切换。ClickHouse 仍为单副本，Dashboard 使用共享管理令牌。 |
+| [数据服务私网访问](../../examples/private-network.env.example) | 部署机具备私网路由和 DNS 时可与任一示例组合。SDK 和 Dashboard 入口仍为公网。 |
+| [Entra 角色](../../examples/entra.env.example) | 可选单租户应用注册和用户级审计，需要目录权限。分配运维权限前先核对[构建控制](advanced.md)。 |
+| [多可用区](../../examples/multi-zone.env.example) | 仅限新集群。三区示例最低七台 VM，使用前确认区域配额和预算。 |
+
+在已有环境变更高可用、存储、机型或出站方式之前，请先查看 `scripts/deploy.sh infra-plan` 和[运维手册](operations.md)。创建资源前先核对[成本](cost.md)。
+
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `AZURE_SUBSCRIPTION_ID` | — | 必填，UUID |
@@ -49,6 +61,7 @@ scripts/deploy.sh check   # 只检查，不部署
 | `DOMAIN` | `""` | 例如 `e2b.example.com`。留空则用 `<ingressIP>.sslip.io` + HTTP |
 | `ACME_EMAIL`、`ACME_SERVER` | `""`、Let's Encrypt 正式环境 | 设置 `DOMAIN` 时使用 |
 | `KUBERNETES_VERSION` | `1.37` | 必须是该区域 `az aks get-versions` 支持的版本 |
+| `AKS_AVAILABILITY_ZONES` | `""` | 仅限新建时选择 2–3 个不同可用区，如 `1,2,3`。系统池和沙箱池下限都须至少等于区数。 |
 | `AKS_SKU_TIER` | `Free` | `Free` 无控制面 SLA，生产建议 `Standard`（约 $73/月） |
 | `AKS_CILIUM_ENABLED` | `false` | `true` 使用 AKS 托管的 Azure CNI Powered by Cilium 数据平面和网络策略引擎，保留 Overlay。优先在新集群验证；已有集群切换可能重建节点或集群，先审查 plan，排空并备份后再迁移。开启引擎不会自动创建隔离规则，也不能代替宿主机上的沙箱防火墙。 |
 | `AKS_OUTBOUND_TYPE` | `userAssignedNATGateway` | 默认 AKS 和 Dashboard 共用 NAT；`loadBalancer` 用 Standard LB 的独立静态出口。已有部署按[分阶段切换](operations.md#切换-aks-出站)操作 |
@@ -70,9 +83,12 @@ scripts/deploy.sh check   # 只检查，不部署
 | `STORAGE_REPLICATION` | `LRS` | 生产可改 `ZRS`。部分切换（如 LRS→GZRS）需要重建账号、会丢失全部模板和快照，部署脚本直接拒绝 |
 | `STORAGE_PUBLIC_NETWORK_ACCESS` | `true` | 见下文「组织策略强制关闭存储公网访问」 |
 | `STATE_PE_SUBNET_ID`、`STATE_PE_LOCATION`、`STATE_PE_DNS_ZONE_ID` | `""` | state 账号的私有终结点，三项要么都填要么都留空 |
-| `ALERT_EMAIL` | `""` | 告警收件邮箱，为空不创建告警，见[告警](operations.md#告警) |
+| `ALERT_EMAIL` | `""` | 可选 Azure Monitor [告警](operations.md#告警) |
+| `OPS_ALERT_WEBHOOK_URL` | `""` | 可选[业务告警定时任务](advanced.md#业务告警-webhook)的 HTTPS 接收地址，按密钥保管 |
 | `PG_CONNECTION` | — | 必填，自备 PostgreSQL 连接串，见下文 |
-| `DASHBOARD_TOKEN` | `""` | dashboard 登录 token，留空自动生成；见 [dashboard.md](dashboard.md#配置env) |
+| `DASHBOARD_TOKEN` | `""` | 共享令牌模式留空自动生成。Entra 模式必须留空。 |
+| `DASHBOARD_AUTH_MODE`、`DASHBOARD_ENTRA_ROLES` | `token`、`""` | `entra` 配合用户或组对象 ID 到角色的 JSON 映射，见[登录说明](advanced.md#microsoft-entra-登录)。 |
+| `DASHBOARD_BUILD_CONTROL` | `false` | 设置回收器后可为 Entra 管理员开启[构建窗口](advanced.md#构建窗口)。 |
 | `DASHBOARD_MIN_REPLICAS` | `0` | 空闲时缩零，首次 HTTP 请求可能冷启动。设为 `1` 可恢复常驻单副本 |
 | `DASHBOARD_POSTGRES_MODE` | `nat` | `nat` 要求 Dashboard 有 NAT 固定出口；移除 NAT 前须选择 `private`（已验证私网）或 `disabled`（仅关闭 Database 直连）。不改变 AKS 的 PostgreSQL 配置 |
 | `DASHBOARD_ALLOWED_IP_RANGES` | `""` | 允许访问 dashboard 的公网 CIDR，逗号分隔；留空不限制 |
@@ -80,11 +96,13 @@ scripts/deploy.sh check   # 只检查，不部署
 
 ### 部署前检查
 
-`scripts/deploy.sh` 每次运行（包括 `check`）都会先做以下检查，**任何一项不合格都会列出全部问题并退出**，修改 `.env` 后重新运行即可：
+`scripts/deploy.sh check` 只做预检，不创建资源。部署各阶段在应用变更前检查相应条件。`output` 只读现有输出，`check-egress` 单独核对出站配置。
 
 - **工具**：`terraform`、`az`、`kubelogin`、`kubectl`、`python3`，且已 `az login`。
 - **离线检查**：每个键都已定义、必填项非空、没有残留 `<...>` 占位符；UUID、区域名、资源组名、域名、邮箱、Kubernetes 版本、节点数、枚举值、布尔值的格式；CIDR 的包含与重叠关系；JSON 合法；`PG_CONNECTION` 格式（缺少 `sslmode` 时给出警告）。
-- **在线检查（只读）**：订阅可访问且已启用；区域有效；资源提供程序 `Microsoft.ContainerService`、`Compute`、`Network`、`Storage`、`Cache`、`ManagedIdentity`、`App`、`OperationalInsights`、`ContainerRegistry` 已注册（后三个供 Dashboard 使用）；Kubernetes 版本可用；VM 规格存在且未对本订阅限制、system 池满足 4 vCPU / 16 GiB、hugepages 不超过内存一半；按 `MIN_COUNT` 计算的配额不足时报错，按 `MAX_COUNT` 不足时警告；资源组已存在但不归本部署管理、或区域不一致时报错；`backend.hcl` 中的资源组与 `RESOURCE_GROUP` 一致；私有终结点子网和 DNS 区域存在；PostgreSQL 主机名无法解析时警告。
+- **服务地址**：`SERVICE_CIDR` 需要容纳 Vector、ClickHouse 和 OTel 的偏移 200–202。首次部署可显式设置 `E2B_VALUES.fixedClusterIPs`。地址必须在对应子网内可用、彼此不同，并避开首个服务地址和 `DNS_SERVICE_IP`。升级时保留已有 Service IP。
+- **在线检查（只读）**：订阅、区域、资源提供程序注册状态、资源组归属和区域、`backend.hcl`、私有终结点子网和 DNS 区域。PostgreSQL 主机名无法解析时警告。
+- **计算资源检查**（`check`、`infra-plan`、`infra`、`all`）：新集群检查 Kubernetes 版本可用性，同时检查机型限制、系统池规格和大页容量。按 VM 系列和区域总核数检查增量，扣除同池同机型已运行的节点；轮换机型按需要额外节点池估算；停机节点不抵扣。剩余配额无法满足最低容量时报错，无法达到上限时警告。`bootstrap`、`platform`、`dashboard` 跳过此项。配额充足不保证区域有库存。
 - **认证方式检查（只读）**：PostgreSQL 密码认证和 Redis 访问密钥仍为 Enabled。E2B 连接这两者只能用密码和密钥，被组织策略关闭时给出警告，不做修改。PostgreSQL 服务器取 `POSTGRES_SERVER_ID`，未填时按连接串主机名在订阅内查找；首次部署 Redis 尚未创建时跳过。
 
 `scripts/destroy.sh` 同样读取 `.env` 并做离线检查。
@@ -139,7 +157,7 @@ docker run --rm -e PGSSLROOTCERT=system postgres:19.0-alpine \
 ```bash
 scripts/deploy.sh            # 等同于依次执行 bootstrap、infra、platform、dashboard
 scripts/deploy.sh infra      # 只执行某一阶段
-scripts/deploy.sh output     # 只读：打印已部署环境的访问信息（API 地址、API key、SDK 环境变量、kubeconfig 命令、dashboard 地址与 token），不做检查也不修改资源
+scripts/deploy.sh output     # API 地址、kubeconfig 命令、SDK 设置命令和 Dashboard 地址
 ```
 
 | 阶段 | 耗时 | 内容 |
@@ -161,7 +179,7 @@ scripts/deploy.sh dashboard
 scripts/deploy.sh check-egress # 只读核对 Azure 的实际 AKS 出口、子网 NAT 和 LB 规则（在安装 Envoy 后运行）
 ```
 
-每个阶段都会先完成全部检查，再把 `.env` 转换成 `TF_VAR_*` 传给 Terraform（转换逻辑见 `scripts/lib/env.sh` 的 `export_tf_vars`）。不建议绕过脚本直接执行 `terraform apply`，否则得不到检查，变量也需要自己导出。
+各阶段先完成对应检查，再由 `scripts/lib/env.sh` 中的 `export_tf_vars` 把 `.env` 转成 `TF_VAR_*`。仅在可信终端使用 `scripts/deploy.sh output --show-secrets` 显示 SDK 环境变量；共享令牌模式下还会显示 Dashboard token。只需单个值时，使用 Terraform 具名输出。避免将这些内容记录到日志和录屏中。
 
 **从早期版本升级（Dashboard 接入 VNet）**：Dashboard 的 Observability 页面要经 VNet 读取 ClickHouse，因此 infra 新增了 `snet-dashboard` 子网（`.env` 的 `SUBNET_DASHBOARD_CIDR`，默认 `10.40.10.0/27`，至少 /27，不能与其他子网重叠），platform 新增了 ClickHouse 内部负载均衡器和只读账号。升级时按 infra → platform → dashboard 的顺序执行。Container Apps 环境加入子网会**重建环境**，dashboard 的访问地址（`*.azurecontainerapps.io`）随之改变，用 `scripts/deploy.sh output` 查看新地址；登录 token 不变。
 

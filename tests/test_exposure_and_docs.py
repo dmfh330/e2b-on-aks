@@ -14,14 +14,22 @@ ROOT = Path(__file__).resolve().parents[1]
 CHART_BASE = ['--set', 'storage.accountName=a', '--set', 'kubeletClientId=x', '--set', 'ingressIP=192.0.2.1',
               '--set', 'ingress.publicIP.name=p', '--set', 'ingress.publicIP.resourceGroup=r']
 INTERNAL = ['--set', 'api.internalLoadBalancer.ip=10.40.3.249']
+TLS = ['--set', 'domain=e2b.example.com', '--set', 'ingress.tls.subscriptionId=test',
+       '--set', 'ingress.tls.resourceGroup=test', '--set', 'ingress.tls.managedIdentityClientId=test']
 
 
 @unittest.skipUnless(shutil.which('helm'), 'helm not installed')
 class ExposureTest(unittest.TestCase):
-    def render(self, template, *args):
-        p = subprocess.run(['helm', 'template', 't', str(ROOT / 'charts/e2b'), *CHART_BASE, *args,
-                            '--show-only', f'templates/{template}'], capture_output=True, text=True)
-        return p.stdout
+    def render(self, template, *args, optional=False):
+        # --show-only also reports a missing manifest when the template is intentionally disabled.
+        p = subprocess.run(['helm', 'template', 't', str(ROOT / 'charts/e2b'), '--kube-version', '1.37.0',
+                            *CHART_BASE, *args], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        docs = [doc for doc in re.split(r'(?m)^---\s*$', p.stdout)
+                if doc.strip().startswith(f'# Source: e2b/templates/{template}\n')]
+        if not optional:
+            self.assertTrue(docs, f'No resources rendered for {template}')
+        return '\n'.join(docs)
 
     def test_plain_http_ingress_drops_admin_token(self):
         self.assertIn('remove: [X-Admin-Token]', self.render('gateway.yaml', *INTERNAL))
@@ -29,12 +37,28 @@ class ExposureTest(unittest.TestCase):
 
     def test_admin_token_kept_without_internal_path_or_with_tls(self):
         self.assertNotIn('X-Admin-Token', self.render('gateway.yaml'))
-        self.assertNotIn('X-Admin-Token', self.render('gateway.yaml', *INTERNAL, '--set', 'domain=e2b.example.com'))
+        out = self.render('gateway.yaml', *INTERNAL, *TLS)
+        self.assertIn('protocol: HTTPS', out)
+        self.assertIn('sectionName: https', out)
+        self.assertIn('name: e2b-wildcard-tls', out)
+        self.assertIn('scheme: https, statusCode: 301', out)
+        self.assertNotIn('X-Admin-Token', out)
+        self.assertIn('secretName: e2b-wildcard-tls', self.render('certificate.yaml', *TLS))
 
     def test_metadata_block_needs_pod_cidr(self):
-        self.assertNotIn('DaemonSet', self.render('imds-guard.yaml'))
+        self.assertEqual('', self.render('imds-guard.yaml', optional=True))
         out = self.render('imds-guard.yaml', '--set', 'podMetadataBlock.podCidr=10.244.0.0/16')
         self.assertIn('value: "10.244.0.0/16"', out)
+
+    def test_multi_replica_system_workloads_spread_and_have_disruption_budgets(self):
+        for key, template in [('api', 'api.yaml'), ('clientProxy', 'client-proxy.yaml'), ('vector', 'vector.yaml')]:
+            with self.subTest(key=key):
+                self.assertNotIn('kind: PodDisruptionBudget', self.render(template))
+                out = self.render(template, '--set', f'{key}.replicas=2')
+                self.assertIn('replicas: 2', out)
+                self.assertIn('topologyKey: kubernetes.io/hostname', out)
+                self.assertIn('kind: PodDisruptionBudget', out)
+                self.assertIn('minAvailable: 1', out)
 
 
 @unittest.skipUnless(shutil.which('bash'), 'bash not installed')
@@ -83,7 +107,7 @@ def docs_pages():
 
 
 def markdown_sources():
-    top = ['README', 'SECURITY', 'terraform/d4s-test/README']
+    top = ['README', 'SECURITY', 'CHANGELOG', 'CONTRIBUTING', 'terraform/d4s-test/README']
     return [ROOT / f'{name}{suffix}' for name in top for suffix in ('.md', '.zh-CN.md')] + docs_pages()
 
 
@@ -121,7 +145,10 @@ class DocLinkTest(unittest.TestCase):
                     if re.match(r'[a-z]+:', link):
                         continue
                     target, _, anchor = link.partition('#')
-                    path = (source.parent / target.replace('%20', ' ')).resolve() if target else source
+                    if target.startswith('/') and (ROOT / 'docs') in source.parents:
+                        path = ROOT / 'docs/public' / target.lstrip('/')
+                    else:
+                        path = (source.parent / target.replace('%20', ' ')).resolve() if target else source
                     if not path.exists() or (anchor and path.suffix == '.md' and anchor not in anchors(path)):
                         broken.append(f'{source.relative_to(ROOT)}: {link}')
         self.assertEqual(broken, [])

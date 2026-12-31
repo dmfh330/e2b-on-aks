@@ -22,12 +22,14 @@
 
 **扩容**：只有需求上升才能增加占位副本，注册额外节点不会自动要求补占位。实际副本数为 `max(期望数, min(原副本数, active + draining, 池上限))`，保留排空期的已有占位；占位 Deployment 设置 `maxSurge: 0`，升级时不额外申请节点。需要扩容时占位 Pod Pending，cluster-autoscaler 发起扩容。新节点加入后，node-prep 预留 hugepages 并重启 kubelet，orchestrator 下载制品后被 api 自动发现。2026-12-18 实测从 AKS `TriggeredScaleUp` 到 API 确认第三台就绪约 117 秒（见[真实负载扩容](reports/multinode-eastus2.md#真实负载扩容)）。
 
-**缩容**（不会中断运行中的沙箱）：
+**缩容和恢复**：
 
 1. 节点数持续多于期望值 `ORCH_AUTOSCALE_SCALE_DOWN_DELAY_MINUTES`（默认 15 分钟）后，控制器选沙箱最少的节点，通过 E2B admin API 把它设为 `standby`（owner 为 `orch-autoscaler`）。`standby` 的节点不再接收新沙箱，已有沙箱继续运行，可以随时恢复为 `ready`；状态记录在 orchestrator 本地，orchestrator 重启后仍然保留。节点打上注解 `e2b.dev/autoscaler-state=draining`。每次只缩一个节点。
-2. 节点上的沙箱自然结束（或被暂停，快照在 Blob 中，可在其他节点恢复）后，控制器去掉 `scale-down-disabled` 注解、cordon 节点、把该节点上的占位 Pod 标为最先删除并减少副本，注解改为 `removing`。
+2. 连续两次观察到本控制器持有 `standby`，且 `sandboxCount`、`sandboxStartingCount`、`outstandingWork` 三个计数均存在且为零，才 cordon 节点、移除 `scale-down-disabled`、写入 `removing`、降低占位 Pod 的删除成本并减少副本。交接期间仍持续核对持有者、状态和计数。
 3. cluster-autoscaler 发现节点空闲 10 分钟（infra 的 `auto_scaler_profile.scale_down_unneeded`）后删除它。节点交给 cluster-autoscaler 后，正常情况下约 10 分钟被删除。
-4. 过程中需求回升：控制器把 `draining`/`removing` 的节点直接收回（恢复 `ready`、uncordon、重新加保护注解），比等新节点快。等待超过 `ORCH_AUTOSCALE_DRAIN_TIMEOUT_MINUTES`（默认 75 分钟，base 模板沙箱最长运行 1 小时）仍有沙箱，也会撤销，之后再重新挑节点。
+4. 需求回升、可用节点少于下限、排空超时（默认 75 分钟）或交接检查不通过时，控制器先带 Kubernetes 资源版本写入 `restoring` 和 `scale-down-disabled=true`。确认保护生效后，才解除自己持有的 standby，清理占位 Pod 的删除偏好并 uncordon。中断和重启后会重试；其他操作者持有的 standby 会保持受保护状态，等待持有者操作。已标记删除的节点不再恢复接单。
+
+该机制覆盖 cluster-autoscaler 缩容。OS 重镜像、升级和主机故障仍可能终止沙箱。每周维护窗口前请停接新任务、等待活跃沙箱完成或暂停、核对上述三个计数，维护后验证恢复。见 [AKS 与节点镜像](#aks-与节点镜像)。
 
 状态都记在节点注解上，控制器重启后会接着处理。查看当前状态：
 
@@ -78,6 +80,8 @@ UPDATE public.project_limits SET concurrent_sandboxes = 24 WHERE concurrent_sand
 `api`、`client-proxy` 是无状态的，默认各 1 副本以节省成本（单副本时不创建 PDB，避免阻塞节点排空）。需要高可用时在 `.env` 中设置 `E2B_VALUES='{"api":{"replicas":2},"clientProxy":{"replicas":2}}'`，然后 `scripts/deploy.sh platform`；副本数大于 1 时自动创建 PDB。
 
 ## 节点维护（排空一个沙箱节点）
+
+整池维护时先停接请求和构建，确认 `sandboxCount`、`sandboxStartingCount`、`outstandingWork` 及宿主机实际进程。使用[只读验收命令](verification.md#只读检查和性能报告)检查维护前和恢复后的状态。[可用区演练](advanced.md#可用区与维护)单独安排。
 
 ```bash
 NODE=aks-orch-xxxxx-vmss000001
@@ -158,6 +162,8 @@ curl -X POST "$API/nodes/$NODE" -H "X-Admin-Token: $ADMIN" -H 'Content-Type: app
 Terraform 与 provider 约束在各模块的 `versions.tf`，实际 provider 版本由 `.terraform.lock.hcl` 锁定。仅改文档不需要部署。Helm chart 变更会重新执行已有迁移、seed 和模板构建 hook；这与 `orchestrator` / `template-manager` 的 `OnDelete` 实例更新是两回事。
 
 ### E2B 版本
+
+2026-12-25 核对 runtime `124f055cb6`、E2B `3b5bddd7d9` 与已发布包。Embed 仍为 `v0.32.0`，envd 为 `v0.10.0`。验收脚本的 Python SDK 已固定为 `2.68.1`，JavaScript SDK 和 CLI 的目标版本分别为 `2.68.0`、`2.26.2`。当前选用与已实测版本的区别见[发布准备](release.md)。
 
 E2B 服务镜像和制品固定在 `charts/e2b/values.yaml` 的 `images`、`artifacts` 中。升级先比较上游 [`main` 的 Embed 配置](https://github.com/e2b-dev/runtime/blob/main/embed/kubernetes/kustomization.yaml)和[发布记录](https://github.com/e2b-dev/runtime/releases)，以 Embed 的实际发布标签为准，同时检查 `.env` 中 `E2B_VALUES` 是否覆盖了镜像版本。核对新版本的环境变量、迁移、模板产物、Azure 存储接入和 Dashboard 依赖的 API 与指标口径后，再更新版本。不要用 `main` 提交号作为发布镜像标签。
 
@@ -291,6 +297,10 @@ az aks nodepool upgrade -g e2b-on-aks --cluster-name aks-e2b -n build -k <versio
 
 ## 密钥轮换
 
+常规 `apply` 和 `scripts/deploy.sh output` 隐藏管理凭据。仅在可信终端执行 `scripts/deploy.sh output --show-secrets` 显示 SDK 环境变量；仅令牌模式还会显示 Dashboard token。妥善保护终端录屏、state 和 JSON 输出。E2B 管理员令牌需单独显式查询 Terraform。已有环境需分别部署一次 `platform` 和 `dashboard` 才能更新旧 state 中的敏感标记。
+
+Dashboard 模板包含不携带密钥值的 `CONFIG_REVISION` 标识。修改引用的密钥会生成新的 Container Apps 修订，无需重建镜像。检查最新修订就绪后登录并验证相关数据源。在 Terraform 之外更新密钥时，仍须重启修订或重新部署。
+
 密码和令牌由 `terraform/platform/main.tf` 的 `random_*` 资源生成，写入 `e2b` 命名空间的 Secret，以环境变量注入各 Pod。用部署脚本轮换，它读取 `.env` 中的全部配置；**不要直接运行 `terraform apply -replace`**，那样 `E2B_VALUES`、团队并发上限等可能被改回默认值。
 
 ```bash
@@ -313,9 +323,9 @@ Secret 改变后会执行一次 `helm upgrade`（迁移、seed、模板构建和
 
 ## 成本（eastus2，按需价格，约数）
 
-按每月 730 小时、四台 VM 和四块 128 GiB Premium 托管系统盘、Dashboard 按需活跃 30 小时、全私网访问估算，约 **$818/月**。若 build 每月运行 30 小时，约 **$644/月**。两者均未计外部 PostgreSQL、流量和日志等用量。详见[与官方 BYOC 的逐项对比及复算命令](cost.md#azure-用量成本估算)。
+按每月 730 小时、四台 VM、四块 128 GiB Premium 系统盘和 Dashboard 活跃 30 小时估算，默认两个私有终结点 **$795.28/月**，五个终结点 **$817.68/月**，五个终结点且构建池仅运行 30 小时 **$643.38/月**。另计自备 PostgreSQL、流量和日志等用量。见[成本模型](cost.md#azure-用量成本估算)。
 
-低成本默认值的代价，生产环境建议在 `.env` 中调整：
+新建生产环境请参考[生产配置示例](../../examples/production.env.example)。API、client-proxy 和 Vector 在多副本时优先分散到不同主机，并创建至少保留一个可用副本的 PDB。调度器仍可能将副本放在同一台主机上，请检查实际落点。PDB 约束主动驱逐，ClickHouse 仍是单副本。
 
 | 取舍 | 影响 | 生产建议 |
 |---|---|---|
@@ -353,6 +363,8 @@ bash scripts/build-pool.sh start
 
 ### 构建池自动回收
 
+下文介绍 CLI 租约。启用 [Dashboard 构建窗口](advanced.md#构建窗口)后增加独立租约，停池前会再次检查。Dashboard 窗口有效时也会阻止手动 `stop --builds-paused`。只有显式请求才能启动构建池。
+
 `.env` 中设置 `BUILD_POOL_AUTO_STOP_MINUTES`（≥15，例如 `60`）并重新部署 `infra` 与 `platform` 后，会创建：
 
 - 托管身份 `id-<前缀>-build-reaper`、只含集群读取和节点池读写的自定义角色，以及 `system:serviceaccount:e2b:build-pool-reaper` 的联合凭据（均不计费）；
@@ -381,9 +393,11 @@ bash scripts/build-pool.sh release          # 提前结束窗口，无活动构�
 
 ## 离线检查
 
-`scripts/check.sh` 跑完全部不依赖 Azure 和集群的检查：Python 测试（含文档内部链接）、Terraform 格式、校验与测试、Helm lint、Dashboard 类型检查、lint 和单元测试。改动提交或部署前运行；GitHub Actions（`.github/workflows/check.yml`）在 push 和 PR 时执行同一脚本。
+`REQUIRE_BUILD_TOOLS=1 scripts/check.sh` 执行 CI 检查，无需 Azure 账号：公开文件清单、ShellCheck、gitleaks 密钥扫描（Git 历史和当前文件）、Python 测试（含文档链接）、Terraform 格式、校验与模拟测试、Helm lint 和渲染、Dashboard lint、类型检查、单元测试和 Next.js 生产构建。安装依赖可能需要网络。未设置该标志时，缺少 Helm、Bun、ShellCheck 或 gitleaks 会跳过相应检查。
 
 ## 告警
+
+[业务告警 Webhook](advanced.md#业务告警-webhook)独立于 Azure Monitor，在集群内读取 E2B、伸缩控制器和 ClickHouse 信号。将 `OPS_ALERT_WEBHOOK_URL` 留空即可关闭。
 
 `.env` 的 `ALERT_EMAIL` 默认为空，不创建任何资源。填写邮箱后执行 `scripts/deploy.sh infra`，创建一个 Action Group 和以下告警：
 
@@ -414,6 +428,6 @@ scripts/destroy.sh          # dashboard → platform → infra，保留 state �
 scripts/destroy.sh --all    # 连同 state 账号一起删除
 ```
 
-脚本显示订阅 ID，要求输入资源组名确认；读取 state 失败时停止，不会跳过阶段继续删除。
+首次删除前核对资源组，读取三个远程 state，并在 infra state 非空时核对订阅。`--all` 还要求本地 bootstrap state 存在。输入资源组名确认后，任一阶段失败都会停止后续删除，已完成的删除不会回滚。仅在**集群永久不可达**时使用 `--skip-unreachable-platform`，再次输入 `skip-<资源组名>` 确认跳过 Kubernetes 卸载。仍会执行全部 state 检查。若保留后端，platform state 中会留下旧记录，复用前需核对处理。
 
 会删除全部沙箱、模板与快照，且无法恢复。自备的 PostgreSQL 不会被删除，E2B 的表和数据仍留在其中；重新部署到同一个库时迁移会跳过已执行的部分，需要全新环境时请先手动清空该库。Azure DNS 区域会随 infra 删除，上级域名中的 NS 记录需要手动清理。

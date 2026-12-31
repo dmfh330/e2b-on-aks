@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { PageHeader } from "@/components/page-header";
+import { BuildWindowPanel } from "@/components/build-window";
 import { QueryState } from "@/components/query-state";
 import { StatusBadge } from "@/components/status-badge";
 import { useApi } from "@/lib/client/api";
@@ -41,6 +42,7 @@ export default function AzurePage() {
         title="Azure Resources"
         description={summary ? `Subscription ${summary.subscriptionId} · Resource group ${summary.resourceGroup}` : "All resources in the deployment resource group"}
       />
+      <BuildWindowPanel />
       <QueryState
         error={error ?? (data && !data.enabled ? data.reason : undefined)}
         data={data?.enabled ? data : undefined}

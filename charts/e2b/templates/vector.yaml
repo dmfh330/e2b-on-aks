@@ -26,6 +26,14 @@ spec:
         checksum/config: {{ .Files.Get "files/vector.toml" | sha256sum }}
     spec:
       nodeSelector: { {{ .Values.nodeRole.labelKey }}: {{ .Values.nodeRole.system }} }
+      {{- if gt (int .Values.vector.replicas) 1 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/name: vector }
+      {{- end }}
       containers:
         - name: vector
           image: {{ .Values.images.vector }}
@@ -65,3 +73,14 @@ spec:
   selector: { app.kubernetes.io/name: vector }
   ports:
     - { name: logs, port: 20006, targetPort: 20006 }
+{{- if gt (int .Values.vector.replicas) 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: vector
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: vector }
+{{- end }}

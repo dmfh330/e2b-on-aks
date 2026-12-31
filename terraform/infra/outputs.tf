@@ -37,6 +37,10 @@ output "service_cidr" {
   value = var.service_cidr
 }
 
+output "dns_service_ip" {
+  value = var.dns_service_ip
+}
+
 output "kubelet_client_id" {
   value = azurerm_user_assigned_identity.kubelet.client_id
 }
@@ -149,5 +153,7 @@ output "build_reaper" {
     idle_minutes = var.build_pool_auto_stop_minutes
     client_id    = local.build_reaper_enabled ? azurerm_user_assigned_identity.build_reaper[0].client_id : ""
     cluster_name = azurerm_kubernetes_cluster.main.name
+    min_count    = var.builder_pool.min_count
+    max_count    = var.builder_pool.max_count
   }
 }

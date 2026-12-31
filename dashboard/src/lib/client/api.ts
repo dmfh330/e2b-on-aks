@@ -3,7 +3,7 @@
 import useSWR, { type SWRConfiguration } from "swr";
 import { clearToken, getToken } from "./token";
 
-// The single entry point for browser calls to /api/*: adds Authorization: Bearer <token>;
+// The single entry point for browser calls to /api/*: same-origin cookies or the shared token;
 // on 401 it clears the token and returns to the login page.
 export class ApiError extends Error {
   constructor(
@@ -20,7 +20,7 @@ export async function api<T = unknown>(path: string, init: RequestInit = {}, tok
   if (init.body !== undefined && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
 
   const res = await fetch(path, { ...init, headers, cache: "no-store" });
-  if (res.status === 401 && typeof window !== "undefined" && !path.startsWith("/api/session")) {
+  if (res.status === 401 && typeof window !== "undefined" && path !== "/api/session") {
     clearToken();
     window.location.replace("/login");
   }

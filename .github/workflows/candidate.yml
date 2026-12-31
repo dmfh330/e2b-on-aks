@@ -1,0 +1,52 @@
+name: Release candidate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+      - uses: azure/setup-helm@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+      - name: Install ShellCheck and gitleaks
+        run: |
+          bash scripts/install-check-tools.sh "$RUNNER_TEMP/check-tools"
+          echo "$RUNNER_TEMP/check-tools" >> "$GITHUB_PATH"
+      - name: Check scripts, Terraform, charts and Dashboard
+        run: REQUIRE_BUILD_TOOLS=1 scripts/check.sh
+      - uses: astral-sh/setup-uv@v10
+      - name: Install manifest validator
+        run: GOBIN="$RUNNER_TEMP" go install github.com/yannh/kubeconform/cmd/kubeconform@v0.8.0
+      - name: Validate Kubernetes and Gateway API resources
+        run: PATH="$RUNNER_TEMP:$PATH" uv run --no-project scripts/check-manifests.py
+      - run: bun install --frozen-lockfile
+        working-directory: docs
+      - run: bun run build
+        working-directory: docs
+        env:
+          DOCS_BASE: /${{ github.event.repository.name }}
+      - name: Package the verified commit
+        run: python3 scripts/package-release.py
+      - name: Verify checksums
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: e2b-on-aks-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

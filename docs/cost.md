@@ -27,7 +27,26 @@ At the point of comparison, the sandbox hosts on both sides have 8 nominal vCPUs
 
 ## Azure usage cost estimate
 
-**Budget conclusion:** the minimum full configuration of this project (four VMs, on-demand Dashboard, fully private access) costs about **$818/month**. If build only runs during 30 hours of build windows per month (automatic reaping is in place), it is about **$644/month**. The two private endpoints and one DNS zone for fully private access cost $15.10 per month, in exchange for being unaffected when corporate policy disables public access to storage and the database. Running all ten official nodes for a full month costs about **$1,786/month**; if the seven dynamic nodes run only half the month, about **$1,201/month**. The difference comes mainly from node hours and cannot be used to infer the savings ratio at an equal volume of business.
+### Optional features in chart 0.4.0
+
+- No change to the default VM footprint. [Entra](advanced.md) uses federated identity; check licensing for groups and Conditional Access. Build control reuses the existing reaper. Each additional hour with one D4ds_v6 running adds about $0.249 in compute at the snapshot price. A request can incur charges even if no template is submitted. The UI uses observed node-hours and excludes sampling gaps.
+- The optional `ops-monitor` CronJob requests 10m CPU and 32 MiB while running every five minutes. Budget for the receiver, outbound traffic and logs. It adds no dedicated VM. Use the existing Azure resource alerts alone if application notifications are unnecessary.
+- [Three zones](../examples/multi-zone.env.example) add two D4as_v6 system nodes, one D4s_v6 sandbox node, three OS disks and the Standard control plane to the evaluation baseline: about **$539.94 extra/month** at 730h, plus HA Redis, ZRS and variable usage. This is an alternative to the production example below. The default two sandbox nodes remain the minimum.
+
+**Budget for the default settings:** **$795.28/month** for four VMs, NAT, an on-demand Dashboard, two private endpoints (Redis and runtime Blob) and two private DNS zones. This estimate excludes your PostgreSQL server, network usage and the variable items below. The estimator uses the same regional price snapshot for every scenario.
+
+| Configuration | Private endpoints / DNS zones | USD/month | Estimator flags |
+|---|---|---:|---|
+| `.env.example` | 2 / 2 | 795.28 | None |
+| Add `STATE_PE_*` (state and SDK upload endpoints) | 4 / 2 | 809.88 | `--state-pe` |
+| Add just `POSTGRES_SERVER_ID` to the defaults | 3 / 3 | 803.08 | `--postgres-pe` |
+| Both options: private data access | 5 / 3 | 817.68 | `--private-access` |
+| Private data access, build pool running 30h | 5 / 3 | 643.38 | `--private-access --build-hours 30` |
+| Same 30h window, LB egress and NAT removed | 5 / 3 | 610.53 | `--private-access --build-hours 30 --lb-egress` |
+
+The detailed comparison below uses **five endpoints**. This adds $22.40 to the defaults. The pre-existing DNS zone for the deployment host is excluded. Private data access leaves the public SDK and Dashboard endpoints in place. The two configurations protect different data paths; check DNS and routes before restricting access. The official sample costs about $1,786 with all ten nodes running for a full month or $1,201 if its seven dynamic nodes run half the month. Different regions, node hours and workloads prevent a like-for-like comparison.
+
+The [production example](../examples/production.env.example) adds a second system node (about $132.86 compute and $17.92 OS disk per month) and the Standard control plane (about $73). Budget at least this additional $223.78 **plus** HA Redis, ZRS, alerts, and your database and usage. Adjust capacity from observed demand. Dashboard charts and the autoscaler recovery changes add no persistent services.
 
 **Implemented scope (2026-12-18):** the production `orch` pool has been rotated to 2–3 D4s_v6 nodes, and the Dashboard has been verified to scale to zero when idle and wake up on HTTP requests. Estimated with the existing ClickHouse HDD, four VMs for a full month and 30 active Dashboard hours, $882.48 → **$802.52/month**, an expected saving of $79.96 per month. Since 2026-12-19, automatic build pool reaping and fully private access are live, and AKS has switched to LB egress with NAT removed: with the existing HDD and build running the full month, about **$783.96/month**; with build running only 30 hours per month, about **$609.66/month**. See the [egress migration record](reports/multinode-eastus2.md#replacing-nat-with-lb-egress-eastus2-2026-12-19). On 2026-12-20 the Dashboard was reduced from 0.5 vCPU / 1 GiB to 0.25 vCPU / 0.5 GiB, saving a further $0.81 per month at 30 on-demand hours; see the [sizing assessment](dashboard.md#container-sizing). All figures below in this section use the new size.
 
@@ -78,14 +97,14 @@ Recalculate offline from the repository root; the script has a fixed price snaps
 
 ```bash
 python3 scripts/estimate-azure-cost.py
-python3 scripts/estimate-azure-cost.py --existing-pvc
-python3 scripts/estimate-azure-cost.py --existing-pvc --no-private-access
-python3 scripts/estimate-azure-cost.py --d4ds-orch --keep-warm --existing-pvc --no-private-access
-python3 scripts/estimate-azure-cost.py --build-hours 30 --nap-hours 365
-python3 scripts/estimate-azure-cost.py --build-hours 30 --d4s-orch
-python3 scripts/estimate-azure-cost.py --build-hours 30 --d4s-orch --lb-egress --egress-migration
-python3 scripts/estimate-azure-cost.py --build-hours 30 --d4s-orch --lb-egress
-python3 scripts/estimate-azure-cost.py --build-hours 30 --d4s
+python3 scripts/estimate-azure-cost.py --private-access --existing-pvc
+python3 scripts/estimate-azure-cost.py --existing-pvc --legacy-state-only
+python3 scripts/estimate-azure-cost.py --d4ds-orch --keep-warm --existing-pvc --legacy-state-only
+python3 scripts/estimate-azure-cost.py --private-access --build-hours 30 --nap-hours 365
+python3 scripts/estimate-azure-cost.py --private-access --build-hours 30 --d4s-orch
+python3 scripts/estimate-azure-cost.py --private-access --build-hours 30 --d4s-orch --lb-egress --egress-migration
+python3 scripts/estimate-azure-cost.py --private-access --build-hours 30 --d4s-orch --lb-egress
+python3 scripts/estimate-azure-cost.py --private-access --build-hours 30 --d4s
 python3 scripts/estimate-azure-cost.py --blob-gb 200 --nat-gb 100 --lb-gb 100 --private-gb 100
 ```
 

@@ -2,7 +2,7 @@
 
 import { Suspense } from "react";
 import Link from "next/link";
-import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { Activity, Box, Boxes, ChevronRight, Cloud, Code, Database, Eye, LayoutDashboard, LogOut, Server, Table2 } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
@@ -21,7 +21,9 @@ import {
   SidebarMenuSubItem,
 } from "@/components/ui/sidebar";
 import { AppLogo } from "@/components/app-logo";
-import { useApi } from "@/lib/client/api";
+import { api, useApi } from "@/lib/client/api";
+import { useAccess } from "@/components/auth-gate";
+import { toast } from "sonner";
 import { clearToken } from "@/lib/client/token";
 import { tableHref } from "@/lib/db";
 import type { DbOverview, DbTableSummary } from "@/lib/types";
@@ -39,7 +41,7 @@ const NAV = [
 
 export function AppSidebar() {
   const pathname = usePathname();
-  const router = useRouter();
+  const { role, mode } = useAccess();
 
   return (
     <Sidebar collapsible="icon">
@@ -80,17 +82,22 @@ export function AppSidebar() {
         </SidebarGroup>
         {/* useSearchParams (current table) needs a Suspense boundary under cacheComponents. */}
         <Suspense fallback={null}>
-          <DatabaseNav />
+          {role === "Administrator" && <DatabaseNav />}
         </Suspense>
       </SidebarContent>
       <SidebarFooter>
+        {mode === "entra" && <span className="px-2 text-xs text-muted-foreground group-data-[collapsible=icon]:hidden">Microsoft Entra · {role}</span>}
         <SidebarMenu>
           <SidebarMenuItem>
             <SidebarMenuButton
               tooltip="Sign out"
-              onClick={() => {
+              onClick={async () => {
+                if (mode === "entra") {
+                  try { await api("/api/session", { method: "DELETE" }); }
+                  catch { toast.error("Sign out failed. Reload the page to check your session."); return; }
+                }
                 clearToken();
-                router.replace("/login");
+                window.location.replace("/login");
               }}
             >
               <LogOut />

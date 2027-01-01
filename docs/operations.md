@@ -139,6 +139,8 @@ New clusters default to `ORCH_POOL_VM_SIZE=Standard_D4s_v6` and keep `BUILD_POOL
 3. Change `ORCH_POOL_VM_SIZE`, and in this maintenance session run `ORCH_POOL_ROTATION_ENABLED=true scripts/deploy.sh infra-plan` and `ORCH_POOL_ROTATION_ENABLED=true scripts/deploy.sh infra`. Check that only orch is being rotated. Don't leave `ORCH_POOL_ROTATION_ENABLED` on long term. If it fails, keep requests stopped, check the actual state of both pools and restore enough healthy nodes; never blindly delete a pool that still has sandboxes.
 4. Confirm that `orchtmp` has been deleted and at least two nodes of the target size are Ready under the original pool name. Restore the original placeholder replicas, wait for `orchestrator` on the new nodes to be ready, then restore `api` and the previously paused controller. Check API registration, scale-down protection and that temporary maintenance states are cleared. After turning off `ORCH_POOL_ROTATION_ENABLED`, review the plan again; removing the temporary pool name setting itself shouldn't change the VM size again. Run the [multi-node verification](verification.md) before accepting work again. Rollback also requires draining and rotation; you can't restore running sandboxes just by changing `.env` back.
 
+**Build pool:** changing `BUILD_POOL_VM_SIZE` makes the `infra` stage rotate the pool through a temporary `buildtmp` pool. There is no confirmation prompt, and running builds are interrupted. Stop new builds and wait for active ones to finish first, allow vCPU quota for both pools, and keep the build pool started. After the rotation, check that `buildtmp` is gone and build a test template.
+
 ## Upgrades
 
 ### Choosing the upgrade path by component

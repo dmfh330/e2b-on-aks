@@ -12,6 +12,7 @@ Release candidate changes for the community reference deployment. [Acceptance st
 - Reapply node protection before returning a host to service. Retry interrupted transitions and check the standby owner and all work counters before handover.
 - Preserve deployment failure codes. Check incremental vCPU requirements, honor custom Service CIDRs and stop teardown on failed state reads or failed stages.
 - Query regions through Azure Resource Manager in the preflight check. Azure CLI 2.94.1 rejects `az account list-locations --subscription`, which made every region look unavailable. Failed region, resource provider and resource group queries now stop the check and show the CLI error.
+- Allow `BUILD_POOL_VM_SIZE` to change on an existing cluster. AzureRM rejected the change without a temporary pool name. See [build pool rotation](docs/operations.md#rotating-the-orch-vm-size).
 - Hide credentials in routine Terraform and CLI output. For explicit retrieval see [secret rotation](docs/operations.md#secret-rotation). Changes to secrets injected into the Dashboard trigger a Container Apps revision.
 - Show estimated sandbox memory headroom, node availability and recent activity on Overview. Prevent changes to a standby held by another operator or controller.
 - Prefer separate system nodes for replicated Vector pods and protect one replica during voluntary evictions. Load the documentation's diagram renderer only on pages that use it.

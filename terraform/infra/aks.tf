@@ -216,6 +216,9 @@ resource "azurerm_kubernetes_cluster_node_pool" "builder" {
   node_taints           = ["e2b.dev/role=${local.builder_role}:NoSchedule"]
   tags                  = local.tags
 
+  # 更改 VM 规格时 AzureRM 需要临时池名；轮换会中断进行中的构建。
+  temporary_name_for_rotation = "buildtmp"
+
   upgrade_settings {
     max_surge = "1"
   }

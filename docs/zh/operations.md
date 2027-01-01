@@ -139,6 +139,8 @@ curl -X POST "$API/nodes/$NODE" -H "X-Admin-Token: $ADMIN" -H 'Content-Type: app
 3. 修改 `ORCH_POOL_VM_SIZE`，在本次维护命令中分别用 `ORCH_POOL_ROTATION_ENABLED=true scripts/deploy.sh infra-plan`、`ORCH_POOL_ROTATION_ENABLED=true scripts/deploy.sh infra`。核对轮换目标仅为 orch。不要把 `ORCH_POOL_ROTATION_ENABLED` 长期开启。若失败，保持停接，核对两个池实际状态并恢复足够的健康节点，切勿盲目删除仍有沙箱的池。
 4. 确认 `orchtmp` 已删除，原池名下至少两台目标机型 Ready。恢复原占位副本数，等待新节点上的 `orchestrator` 就绪，再恢复 `api` 和之前暂停的控制器。检查 API 注册、缩容保护、临时维护状态是否解除。关闭 `ORCH_POOL_ROTATION_ENABLED` 后复核计划，清除临时池名配置本身不应再次改变 VM 规格。执行[多节点验收](verification.md)后再恢复接单。回退也需要排空和轮换，不能靠直接改回 `.env` 恢复运行中的沙箱。
 
+**构建池**：修改 `BUILD_POOL_VM_SIZE` 后，`infra` 阶段会借助临时池 `buildtmp` 轮换构建池。此操作没有确认提示，并会中断进行中的构建。请先停接新构建并等待现有构建完成，预留两个池同时存在所需的 vCPU 配额，并保持构建池为启动状态。轮换后确认 `buildtmp` 已删除，再构建一个测试模板。
+
 ## 升级
 
 ### 按组件选择升级入口

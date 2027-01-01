@@ -14,11 +14,14 @@ AZ = r'''#!/bin/bash
 echo "az $1 $2" >> "$CALLS"
 case "$1 $2" in
   'account show') echo Enabled ;;
-  'account list-locations') echo eastus2 ;;
   'provider show') echo Registered ;;
   'group show') echo eastus2 ;;
   'aks list') echo '[{"power":"Running","pools":[{"name":"system","vmSize":"Standard_D4as_v6","count":1},{"name":"orch","vmSize":"Standard_D4s_v6","count":2},{"name":"build","vmSize":"Standard_D4ds_v6","count":1}]}]' ;;
-  'rest --method') cat skus.json ;;
+  'rest --method')
+    if [[ "$*" == *"/subscriptions/$AZURE_SUBSCRIPTION_ID/locations?"* ]]; then
+      [[ -z ${FAIL_LOCATIONS-} ]] || { echo 'ERROR: region query failed' >&2; exit 2; }
+      echo eastus2
+    else cat skus.json; fi ;;
   'vm list-usage') echo '[{"name":{"value":"cores"},"currentValue":16,"limit":24}]' ;;
   'redisenterprise list'|'postgres flexible-server'|'storage blob') exit 0 ;;
   *) exit 72 ;;
@@ -108,6 +111,16 @@ class DeployTest(unittest.TestCase):
         self.assertIn('az aks list', self.calls.read_text())
         self.assertIn('az vm list-usage', self.calls.read_text())
         self.assertNotIn('az aks get-versions', self.calls.read_text())
+        self.assertNotIn(' apply ', self.calls.read_text())
+
+    def test_region_check_separates_query_failure_from_unavailable_region(self):
+        p = self.cli('platform', FAIL_LOCATIONS='1')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('region query failed', p.stderr)
+        self.assertNotIn('AZURE_LOCATION=', p.stderr)
+        p = self.cli('platform', AZURE_LOCATION='westus2')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('AZURE_LOCATION=westus2 is unavailable', p.stderr)
         self.assertNotIn(' apply ', self.calls.read_text())
 
     def test_examples_use_known_settings_and_keep_two_hosts(self):

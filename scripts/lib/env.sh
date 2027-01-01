@@ -415,7 +415,12 @@ validate_azure() {
   [ "$state" = "Enabled" ] || err "Subscription state: $state (expected Enabled)" "订阅状态是 $state，需要 Enabled"
 
   local locations
-  locations="$(az account list-locations --subscription "$sub" -o tsv --query "[?metadata.regionType=='Physical'].name" 2>/dev/null || true)"
+  # az account list-locations 不接受 --subscription（CLI 2.94.1），直接按订阅查询 ARM。
+  if ! locations="$(az rest --method get -o tsv --query "value[?metadata.regionType=='Physical'].name" \
+      --url "https://management.azure.com/subscriptions/$sub/locations?api-version=2022-12-01")"; then
+    err 'Could not list Azure regions. See the Azure CLI error above.' '无法查询订阅的可用区域，请查看上方 Azure CLI 报错。'
+    report_env Azure
+  fi
   grep -qx "$loc" <<<"$locations" || err "AZURE_LOCATION=$loc is unavailable. Check az account list-locations." "AZURE_LOCATION=$loc 不是订阅中可用的区域（az account list-locations -o table）"
   if [ -n "$REDIS_LOCATION" ] && ! grep -qx "$REDIS_LOCATION" <<<"$locations"; then
     err "REDIS_LOCATION=$REDIS_LOCATION is unavailable" "REDIS_LOCATION=$REDIS_LOCATION 不是订阅中可用的区域"

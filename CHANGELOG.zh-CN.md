@@ -11,7 +11,7 @@
 - 增加维护前只读检查、脱敏性能汇总和手动触发的候选包工作流。工作流验证和打包指定提交，不对外发布。
 - 节点恢复接单前先恢复缩容保护。中断后重试，在交接前核对 standby 持有者和全部工作计数。
 - 部署失败返回真实错误码。按新增 vCPU 核对配额，支持自定义 Service CIDR，读取 state 或任一阶段失败时停止销毁。
-- 部署前检查改为通过 Azure Resource Manager 查询区域。Azure CLI 2.94.1 不接受 `az account list-locations --subscription`，曾导致所有区域被误报为不可用。查询失败时现在会显示 CLI 原始报错。
+- 部署前检查改为通过 Azure Resource Manager 查询区域。Azure CLI 2.94.1 不接受 `az account list-locations --subscription`，曾导致所有区域被误报为不可用。区域、资源提供程序或资源组查询失败时，检查现在会停止并显示 CLI 原始报错。
 - 常规 Terraform 和 CLI 输出隐藏凭据。主动查看方法见[密钥轮换](docs/zh/operations.md#密钥轮换)。注入 Dashboard 的密钥变更会触发新的 Container Apps 修订。
 - Overview 显示沙箱内存余量估算、节点可用情况及近期活动。保护由其他操作者或控制器持有的 standby 状态。
 - 多副本 Vector 优先分散到不同系统节点，主动驱逐时保护一个可用副本。文档站仅在需要时加载图表渲染器。

@@ -434,13 +434,20 @@ validate_azure() {
   local rp
   for rp in Microsoft.ContainerService Microsoft.Compute Microsoft.Network Microsoft.Storage Microsoft.Cache Microsoft.ManagedIdentity \
     Microsoft.App Microsoft.OperationalInsights Microsoft.ContainerRegistry; do
-    state="$(az provider show -n "$rp" --subscription "$sub" --query registrationState -o tsv 2>/dev/null || true)"
+    if ! state="$(az provider show -n "$rp" --subscription "$sub" --query registrationState -o tsv)"; then
+      err "Could not query resource provider $rp. See the Azure CLI error above." "无法查询资源提供程序 $rp，请查看上方 Azure CLI 报错。"
+      report_env Azure
+    fi
     [ "$state" = "Registered" ] || err "Register $rp in the target subscription and wait for Registered (az provider register -n $rp)." "资源提供程序 $rp 未注册。在目标订阅中执行 az provider register -n $rp 并等待状态变为 Registered。"
   done
 
   # 统一资源组：已存在但不是本仓库的 bootstrap 创建的，bootstrap 会报 already exists；区域不同会导致重建。
-  local rg_loc bootstrap_state="$ROOT/terraform/bootstrap/terraform.tfstate"
-  rg_loc="$(az group show -n "$RESOURCE_GROUP" --subscription "$sub" --query location -o tsv 2>/dev/null || true)"
+  local rg_exists rg_loc='' bootstrap_state="$ROOT/terraform/bootstrap/terraform.tfstate"
+  if ! rg_exists="$(az group exists -n "$RESOURCE_GROUP" --subscription "$sub")" ||
+    { [ "$rg_exists" = true ] && ! rg_loc="$(az group show -n "$RESOURCE_GROUP" --subscription "$sub" --query location -o tsv)"; }; then
+    err "Could not query RESOURCE_GROUP=$RESOURCE_GROUP. See the Azure CLI error above." "无法查询资源组 $RESOURCE_GROUP，请查看上方 Azure CLI 报错。"
+    report_env Azure
+  fi
   if [ -n "$rg_loc" ]; then
     if ! { [ -f "$bootstrap_state" ] && grep -q "\"name\": \"$RESOURCE_GROUP\"" "$bootstrap_state"; }; then
       err 'Existing RESOURCE_GROUP does not match local bootstrap state. Restore that state or choose a new group.' '资源组已存在，与本地 bootstrap state 不符。请恢复该 state 或选择新资源组。'

@@ -14,8 +14,15 @@ AZ = r'''#!/bin/bash
 echo "az $1 $2" >> "$CALLS"
 case "$1 $2" in
   'account show') echo Enabled ;;
-  'provider show') echo Registered ;;
-  'group show') echo eastus2 ;;
+  'provider show')
+    [[ -z ${FAIL_PROVIDER-} ]] || { echo 'ERROR: provider query failed' >&2; exit 2; }
+    echo "${PROVIDER_STATE:-Registered}" ;;
+  'group exists')
+    [[ ${FAIL_GROUP-} != exists ]] || { echo 'ERROR: group query failed' >&2; exit 2; }
+    echo "${GROUP_EXISTS:-true}" ;;
+  'group show')
+    [[ ${FAIL_GROUP-} != show ]] || { echo 'ERROR: group query failed' >&2; exit 2; }
+    echo eastus2 ;;
   'aks list') echo '[{"power":"Running","pools":[{"name":"system","vmSize":"Standard_D4as_v6","count":1},{"name":"orch","vmSize":"Standard_D4s_v6","count":2},{"name":"build","vmSize":"Standard_D4ds_v6","count":1}]}]' ;;
   'rest --method')
     if [[ "$*" == *"/subscriptions/$AZURE_SUBSCRIPTION_ID/locations?"* ]]; then
@@ -122,6 +129,29 @@ class DeployTest(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('AZURE_LOCATION=westus2 is unavailable', p.stderr)
         self.assertNotIn(' apply ', self.calls.read_text())
+
+    def test_provider_check_separates_query_failure_from_unregistered(self):
+        p = self.cli('platform', FAIL_PROVIDER='1')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('provider query failed', p.stderr)
+        self.assertNotIn('az provider register', p.stderr)
+        p = self.cli('platform', PROVIDER_STATE='NotRegistered')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('az provider register', p.stderr)
+        self.assertNotIn(' apply ', self.calls.read_text())
+
+    def test_group_query_failure_is_not_treated_as_a_missing_group(self):
+        for command in ('exists', 'show'):
+            with self.subTest(command):
+                p = self.cli('platform', FAIL_GROUP=command)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn('group query failed', p.stderr)
+                self.assertIn('Could not query RESOURCE_GROUP', p.stderr)
+        self.assertNotIn(' apply ', self.calls.read_text())
+        self.calls.write_text('')
+        p = self.cli('bootstrap', GROUP_EXISTS='false')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn('az group show', self.calls.read_text())
 
     def test_examples_use_known_settings_and_keep_two_hosts(self):
         def settings(path):
